@@ -23,8 +23,9 @@ use super::clock::{date_key, day_of, local_midnight_ms};
 use super::record::{DailyEntry, RequestEntry};
 use super::report::{
     build_accounts, build_models, build_providers, build_top_model, cache_rates, cache_trend_24h,
-    daily_trend, heatmap, model_stat_key, normalize_range, push_account_accum, push_model_accum,
-    push_provider_accum, range_bounds, range_totals, streak, SummaryRow,
+    daily_trend, heatmap, heatmap_months, heatmap_weeks, model_stat_key, normalize_range,
+    push_account_accum, push_model_accum, push_provider_accum, range_bounds, range_totals, streak,
+    SummaryRow,
 };
 use super::{daily, sql};
 use super::legacy;
@@ -222,7 +223,17 @@ pub(super) fn remap_model_days(conn: &mut rusqlite::Connection) -> rusqlite::Res
 /// `day` 是本地自然日，区间按 `[当天零点, 次日零点)` 取 —— 与 `date_key(day_of(ts))`
 /// 的归档口径同源（都用 `clock` 的本地时区工具），所以「某条明细属于哪一天」
 /// 与「重算时按哪个区间取它」不可能对不上。
-fn rebuild_day(conn: &rusqlite::Connection, day: NaiveDate) -> rusqlite::Result<()> {
+pub(super) fn normalize_origin_filter(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim).map(str::to_lowercase).as_deref() {
+        Some("gateway") => Some(super::record::ORIGIN_GATEWAY),
+        Some("local_direct") | Some("local-direct") | Some("localdirect") => {
+            Some(super::record::ORIGIN_LOCAL_DIRECT)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn rebuild_day(conn: &rusqlite::Connection, day: NaiveDate) -> rusqlite::Result<()> {
     let key = date_key(day);
     let start = local_midnight_ms(day);
     // 开区间上界减 1 毫秒，等价于 `[start, next_start)`；用 1ms 而不是直接取
@@ -287,6 +298,8 @@ pub(super) fn summarize(
     let models = build_models(&totals.model_totals);
     let trend = daily_trend(daily, &start_date, &end_date);
     let map = heatmap(daily, now_day);
+    let weeks = heatmap_weeks(daily);
+    let months = heatmap_months(daily);
     let consecutive = streak(daily, now_day);
 
     // cacheRates 走 SQL 侧的窗口合计（四组 (hit, input)，见 `sql::sum_cache_windows`）；
@@ -324,6 +337,8 @@ pub(super) fn summarize(
         // 「用量花在哪个模型上」——报表的「模型用量」环形图直接读它
         "models": models,
         "heatmap": map,
+        "heatmapWeeks": weeks,
+        "heatmapMonths": months,
         "cacheRates": rates,
         "cacheTrend24h": cache_trend,
         "dailyTrend": trend,
@@ -383,10 +398,15 @@ pub(super) fn fold_into_daily(day: &mut DailyEntry, item: &RequestEntry) {
         &mut day.account_stats,
         &item.account_id,
         &item.account_name,
+        &item.provider,
         1,
         i64::from(success),
         item.total_tokens,
         item_cost,
         item_unpriced,
     );
+    // 模型维度有界：条目数或序列化字节数超限时，用量最小的条目并入「其他」桶。
+    // 记账、整行重算与各路回填都从这一个入口累加，放在这里，运行期的累加写路径
+    // 都受它约束。
+    day.bound_model_lists();
 }

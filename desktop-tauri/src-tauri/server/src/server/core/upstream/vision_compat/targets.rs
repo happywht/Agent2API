@@ -48,9 +48,13 @@ fn resolve_in_route(service: &UpstreamService, ctx: &ProviderContext<'_>, mut ta
     if !key_scope::allows_provider(ctx.key_scope, &target.provider) {
         return Err(GatewayError::with_status(403, "当前网关 Key 不允许所选视觉提供商").with_code("vision_target_forbidden"));
     }
-    let permission_model = routing.group.as_ref().map(|group| group.model.as_str()).unwrap_or(request_model);
-    if !key_scope::allows_model(ctx.key_scope, permission_model)
-        || !key_scope::allows_model(ctx.key_scope, &target.model) {
+    let model_allowed = if let Some(group) = &routing.group {
+        key_scope::allows_routing_group(ctx.key_scope, &group.id, &group.model)
+    } else {
+        key_scope::allows_model(ctx.key_scope, request_model)
+            && key_scope::allows_model(ctx.key_scope, &target.model)
+    };
+    if !model_allowed {
         return Err(GatewayError::with_status(403, "当前网关 Key 不允许所选视觉模型").with_code("vision_target_forbidden"));
     }
     let Some(canonical_model) = compatible(&target, needs) else {
@@ -75,6 +79,13 @@ fn resolve_in_route(service: &UpstreamService, ctx: &ProviderContext<'_>, mut ta
         if !actual.eq_ignore_ascii_case(&target.model) {
             return Err(GatewayError::with_status(409, "视觉模型映射已经改变，请重新保存图片兼容配置").with_code("vision_target_changed"));
         }
+    } else if target.reasoning.is_empty() {
+        target.reasoning = if crate::server::core::custom_providers::is_custom_provider_id(&target.provider) {
+            crate::server::core::custom_providers::direct_wire_model_for(&target.provider, &target.model).1
+        } else {
+            catalog::direct_wire_target_for_provider(&target.model, &target.provider).reasoning
+        }
+        .unwrap_or_default();
     }
     let routing = routing.for_vision_target(&service.store, &target.provider, &target.model,
         ctx.key_scope, ctx.pinned_account, None, Some(needs))?;
@@ -88,6 +99,13 @@ pub(super) fn original(service: &UpstreamService, ctx: &ProviderContext<'_>, ori
         target.reasoning = if crate::server::core::custom_providers::is_custom_provider_id(&target.provider) {
             crate::server::core::custom_providers::wire_model_for(&target.provider, &request_model).1
         } else { catalog::wire_target_for_provider(&request_model, &target.provider, original.account.as_ref()).reasoning }.unwrap_or_default();
+    } else {
+        target.reasoning = if crate::server::core::custom_providers::is_custom_provider_id(&target.provider) {
+            crate::server::core::custom_providers::direct_wire_model_for(&target.provider, &target.model).1
+        } else {
+            catalog::direct_wire_target_for_provider(&target.model, &target.provider).reasoning
+        }
+        .unwrap_or_default();
     }
     let routing = ctx.routing.for_vision_target(&service.store, &target.provider, &target.model,
         ctx.key_scope, ctx.pinned_account, original.account.as_ref().map(routing_groups::attempt_key).as_deref(), None)?;

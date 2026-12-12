@@ -1,5 +1,5 @@
 import { getAuth, normalized, publicAccount, refresh, refreshLead, noteSignIn } from "./accounts.mjs"
-import { resolvePrompts } from "./login-prompts.mjs"
+import { keyPrompt, resolvePrompts } from "./login-prompts.mjs"
 import { scope, untilCancelled } from "./fetch.mjs"
 import { methods, start, poll, callback, cancel } from "./login.mjs"
 import { metadata, listModels, refreshModels, protocolOf, providerInfo, restoreModels, modelForRequest, warmCatalogs, authOptions } from "./models.mjs"
@@ -21,6 +21,41 @@ export { safeMessage }
 
 function unsupported(message = "Plugin does not provide this capability") {
   return Object.assign(new Error(message), { code: "unsupported" })
+}
+
+function normalizePluginResponse(value) {
+  if (value instanceof Response) return value
+  if (!value || typeof value !== "object") return null
+  const status = Number(value.status)
+  if (!Number.isInteger(status) || status < 100 || status > 599) return null
+  let headers
+  try {
+    headers = value.headers instanceof Headers ? new Headers(value.headers) : new Headers(value.headers ?? {})
+  } catch {
+    return null
+  }
+  if ([101, 204, 205, 304].includes(status)) return new Response(null, { status, headers })
+  const body = value.body
+  if (body instanceof ReadableStream || typeof body === "string" || body instanceof Uint8Array || body instanceof ArrayBuffer || body == null) {
+    return new Response(body ?? null, { status, headers })
+  }
+  if (typeof value.arrayBuffer === "function" || typeof value.text === "function") {
+    const stream = new ReadableStream({
+      async start(controller) {
+        try {
+          const data = typeof value.arrayBuffer === "function"
+            ? new Uint8Array(await value.arrayBuffer())
+            : new TextEncoder().encode(String(await value.text()))
+          if (data.byteLength > 0) controller.enqueue(data)
+          controller.close()
+        } catch (error) {
+          controller.error(error)
+        }
+      },
+    })
+    return new Response(stream, { status, headers })
+  }
+  return null
 }
 
 async function conversation(provider, params, call) {
@@ -79,8 +114,8 @@ async function conversation(provider, params, call) {
   void Promise.resolve(fetching).then(response => {
     if (call.signal.aborted) void response?.body?.cancel().catch(() => {})
   }, () => {})
-  let response = await untilCancelled(fetching, call.signal)
-  if (!(response instanceof Response)) throw new Error("Plugin did not return an HTTP response")
+  let response = normalizePluginResponse(await untilCancelled(fetching, call.signal))
+  if (!response) throw new Error("Plugin did not return an HTTP response")
   response = await preserveRefreshableSignIn(response, provider, auth)
   if (response.status >= 300 && response.status < 400) { await response.body?.cancel(); throw new Error("Upstream redirected without a compatible plugin redirect handler") }
   if (response.ok && !response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
@@ -90,6 +125,7 @@ async function conversation(provider, params, call) {
   await noteSignIn(response.headers.get("x-magpie-sign-in"))
   await send({ id: call.id, event: "head", status: response.status,
     headers: { ...Object.fromEntries([...response.headers].filter(([name]) => name !== "set-cookie")),
+      "x-agent2api-upstream-protocol": protocol,
       ...(native ? { "x-agent2api-native": params.native_protocol } : {}) }, upstream: "chat" })
   if (!response.ok) {
     const reader = response.body?.getReader()
@@ -178,20 +214,30 @@ async function normalize(provider, params) {
   context.inputSecrets = Object.values(inputs).filter(value => typeof value === "string" && value)
   if (typeof inputs.key === "string") context.loginAuth = { key: inputs.key }
   await validateInputs(method, inputs)
+  const synthesizedKey = Boolean(keyPrompt(method))
   const rawKey = typeof inputs.key === "string" ? inputs.key.trim() : ""
+  if (synthesizedKey && !rawKey) throw new Error("请填写 API Key")
   const isJsonKey = rawKey.startsWith("{") || rawKey.startsWith("[")
-  const result = typeof method.authorize === "function"
-    ? await method.authorize(inputs, { signal: context.signal })
-    : (isJsonKey || (provider.originalID || provider.id) === "commandcode-plan")
-      ? await importCredential(provider, inputs.key, { signal: context.signal, inputs })
-      : { type: "success", key: inputs.key, metadata: inputs }
-  if (result?.type !== "success") throw new Error(result?.error || "Plugin rejected the credentials")
-  context.signal.throwIfAborted()
   const cleanInputs = { ...inputs }
   if (method.file?.field) delete cleanInputs[method.file.field]
-  if (isJsonKey) delete cleanInputs.key
-  if (!("refresh" in result)) result.metadata = { ...cleanInputs, ...result.metadata }
-  if (!("refresh" in result) && !("key" in result) && typeof inputs.key === "string" && !isJsonKey) result.key = inputs.key
+  if (isJsonKey || synthesizedKey) delete cleanInputs.key
+  const authorizeInputs = synthesizedKey && (method.prompts?.length || typeof method.ask === "function")
+    ? Object.fromEntries(Object.entries(inputs).filter(([name]) => name !== "key"))
+    : inputs
+  const result = typeof method.authorize === "function"
+    ? await method.authorize(authorizeInputs, { signal: context.signal })
+    : (isJsonKey || (provider.originalID || provider.id) === "commandcode-plan")
+      ? await importCredential(provider, inputs.key, { signal: context.signal, inputs })
+      : { type: "success", key: rawKey, metadata: cleanInputs }
+  if (result?.type !== "success") throw new Error(result?.error || "Plugin rejected the credentials")
+  context.signal.throwIfAborted()
+  if (!("refresh" in result)) {
+    result.metadata = { ...cleanInputs, ...result.metadata }
+    if (!("key" in result)) {
+      if (rawKey && !isJsonKey) result.key = rawKey
+      else throw new Error("Plugin returned no API key")
+    }
+  }
   return normalized(provider.id, result, params.name, provider.hooks.auth?.single === true)
 }
 

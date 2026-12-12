@@ -48,6 +48,12 @@ pub const KEY_REQUEST_RETENTION_DAYS: &str = "requestLogRetentionDays";
 pub const KEY_DAILY_RETENTION_DAYS: &str = "dailyAggregateRetentionDays";
 pub const KEY_LOG_RETENTION_COUNT: &str = "logRetentionCount";
 pub const KEY_REQUEST_RETENTION_COUNT: &str = "requestLogRetentionCount";
+/// 是否记录逐条请求日志明细（`requests` / `request_raw`）。
+///
+/// 默认开启（兼容旧配置）。关闭后不再写入在途行、终态明细和下游正文，
+/// 显著降低老旧 NAS / 小盘 / 极高并发场景的磁盘写入，同时保留按天聚合报表、
+/// 账号限流计数和网关 Key 用量统计。
+pub const KEY_REQUEST_LOG_ENABLED: &str = "requestLogEnabled";
 
 /// 事件日志的保存目录（config.json 键）。
 ///
@@ -316,7 +322,7 @@ pub struct ProviderPromptPatch {
     pub inline: Option<String>,
 }
 
-/// 系统提示词设置（设置页「通用 → 系统提示词」）。
+/// 系统提示词设置（设置页「网关 → 系统提示词」）。
 ///
 /// 与 `RetrySettings` 同一取舍：几个值总是一起用（转发层逐请求取一次、
 /// 接口一起返回），打包成一个值让调用方一次拿到，不必多次读锁。
@@ -411,6 +417,7 @@ pub const DEFAULT_REQUEST_RETENTION_DAYS: i64 = 99999;
 pub const DEFAULT_DAILY_RETENTION_DAYS: i64 = 99999;
 pub const DEFAULT_LOG_RETENTION_COUNT: i64 = 10_000;
 pub const DEFAULT_REQUEST_RETENTION_COUNT: i64 = 1_000_000;
+pub const DEFAULT_REQUEST_LOG_ENABLED: bool = true;
 pub const RETENTION_MIN_COUNT: i64 = 1;
 pub const RETENTION_MAX_COUNT: i64 = 100_000_000;
 
@@ -445,6 +452,8 @@ pub struct RetentionSettings {
     pub request_count: i64,
     /// 按天聚合保留天数
     pub daily_days: i64,
+    /// 是否记录逐条请求日志明细（默认 true）
+    pub request_log_enabled: bool,
 }
 
 impl Default for RetentionSettings {
@@ -455,6 +464,7 @@ impl Default for RetentionSettings {
             request_days: DEFAULT_REQUEST_RETENTION_DAYS,
             request_count: DEFAULT_REQUEST_RETENTION_COUNT,
             daily_days: DEFAULT_DAILY_RETENTION_DAYS,
+            request_log_enabled: DEFAULT_REQUEST_LOG_ENABLED,
         }
     }
 }
@@ -468,6 +478,7 @@ pub struct RetentionPatch {
     pub request_days: Option<i64>,
     pub request_count: Option<i64>,
     pub daily_days: Option<i64>,
+    pub request_log_enabled: Option<bool>,
 }
 
 // ─── 定时任务设置的键名与边界（config.json 里的字段名**就是契约**）─────
@@ -781,6 +792,14 @@ pub const DEFAULT_TIMEOUT_BODY_SECONDS: i64 = 300;
 /// 想禁用某一阶段保护的人其实要的是把它调大到上限）。
 pub const TIMEOUT_MIN_SECONDS: i64 = 1;
 pub const TIMEOUT_MAX_SECONDS: i64 = 3600;
+
+/// 下游流式连接心跳保活开关（SSE / WebSocket；默认开）。
+pub const KEY_STREAM_KEEPALIVE_ENABLED: &str = "streamKeepaliveEnabled";
+/// 心跳间隔秒数（默认 15，合法 1~300）。
+pub const KEY_STREAM_KEEPALIVE_SECONDS: &str = "streamKeepaliveSeconds";
+pub const DEFAULT_STREAM_KEEPALIVE_SECONDS: i64 = 15;
+pub const MIN_STREAM_KEEPALIVE_SECONDS: i64 = 1;
+pub const MAX_STREAM_KEEPALIVE_SECONDS: i64 = 300;
 
 /// 上游请求超时（设置页「通用 → 请求超时」区域）。
 ///
@@ -1097,6 +1116,11 @@ pub const KEY_ROUTING_STRATEGY: &str = "routingStrategy";
 ///   - `Turn`：只在单条请求内不换号（与转发既有行为一致，跨请求不粘）；
 ///   - `Off`：每条请求独立选。
 pub const KEY_ROUTING_STICKY: &str = "routingSticky";
+/// 生效优先级：会话粘滞与消耗顺序冲突时谁先生效（`routingPriority`）。
+///
+///   - `Sticky`（默认）：会话粘滞 > 消耗顺序（同一会话继续留在原账号）；
+///   - `Consumption`：消耗顺序 > 会话粘滞（队列首位变化时立即切到新首位）。
+pub const KEY_ROUTING_PRIORITY: &str = "routingPriority";
 /// 失败退避：转发失败的账号休息一会儿再回来（`routingFailoverBackoff`，默认开）
 pub const KEY_ROUTING_FAILOVER_BACKOFF: &str = "routingFailoverBackoff";
 /// 限流垫底（Sink）：还有额度时被 429 的账号排到队尾，**30 分钟后自动回到队列**，
@@ -1127,6 +1151,9 @@ pub const STICKY_OFF: &str = "off";
 pub const STICKY_TURN: &str = "turn";
 pub const STICKY_SESSION: &str = "session";
 pub const STICKY_AUTO: &str = "auto";
+
+pub const ROUTING_PRIORITY_STICKY: &str = "sticky";
+pub const ROUTING_PRIORITY_CONSUMPTION: &str = "consumption";
 
 /// 熔断阈值合法范围：1~20 次
 pub const ROUTING_BREAKER_MIN_THRESHOLD: i64 = 1;
@@ -1212,12 +1239,49 @@ impl StickyMode {
     }
 }
 
+/// 生效优先级档位（`RoutingPriority`）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutingPriority {
+    Sticky,
+    Consumption,
+}
+
+impl RoutingPriority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sticky => ROUTING_PRIORITY_STICKY,
+            Self::Consumption => ROUTING_PRIORITY_CONSUMPTION,
+        }
+    }
+
+    pub fn from_id(value: &str) -> Self {
+        match value {
+            ROUTING_PRIORITY_CONSUMPTION => Self::Consumption,
+            _ => Self::Sticky,
+        }
+    }
+
+    /// 会话粘滞是否高于消耗顺序
+    pub fn sticky_beats_order(&self) -> bool {
+        matches!(self, Self::Sticky)
+    }
+}
+
+/// 独立路由内单个提供商的账号消耗顺序来源（跟随提供商组 / 本路由手动）。
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountOrderMode {
+    FollowGroup,
+    Manual,
+}
+
 /// 账号路由设置（账号页「路由」区域）。转发层逐请求取一次快照
 /// （`Copy`），改完设置下一个请求立即生效 —— 与超时 / 重试同一模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutingSettings {
     pub strategy: RouteStrategy,
     pub sticky: StickyMode,
+    pub priority: RoutingPriority,
     pub failover_backoff: bool,
     pub sink: bool,
     pub breaker_enabled: bool,
@@ -1231,6 +1295,7 @@ impl Default for RoutingSettings {
         Self {
             strategy: RouteStrategy::Order,
             sticky: StickyMode::Auto,
+            priority: RoutingPriority::Sticky,
             failover_backoff: true,
             sink: true,
             breaker_enabled: false,
@@ -1246,6 +1311,7 @@ impl Default for RoutingSettings {
 pub struct RoutingPatch {
     pub strategy: Option<RouteStrategy>,
     pub sticky: Option<StickyMode>,
+    pub priority: Option<RoutingPriority>,
     pub failover_backoff: Option<bool>,
     pub sink: Option<bool>,
     pub breaker_enabled: Option<bool>,

@@ -14,6 +14,10 @@ pub const CDN_FEEDS_BASE: &str = "https://cdn.agent2api.dev/agent2api/feeds";
 pub const CDN_APP_INDEX_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/updates/app.json";
 pub const CDN_RELEASES_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/updates/releases.json";
 pub const CDN_PLUGIN_CATALOG_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/plugins/catalog.json";
+pub const CDN_COMMUNITY_WASM_CATALOG_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/plugins/community-wasm.json";
+pub const API_COMMUNITY_WASM_CATALOG_URL: &str = "https://agent2api.dev/api/plugins/community-wasm/catalog";
+pub const CDN_COMMUNITY_PLUGINS_CATALOG_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/plugins/community-plugins.json";
+pub const API_COMMUNITY_PLUGINS_CATALOG_URL: &str = "https://agent2api.dev/api/plugins/community-plugins/catalog";
 pub const CDN_COMMUNITY_CATALOG_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/community/catalog.json";
 pub const CDN_COMMUNITY_DISTRIBUTION_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/community/distribution.json";
 pub const CDN_COMMUNITY_REGISTRY_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/community/registry.json";
@@ -100,6 +104,32 @@ pub fn download_url(value: &str) -> bool {
     })
 }
 
+pub fn plugin_download_url(value: &str) -> bool {
+    trusted_url(value) && url::Url::parse(value).is_ok_and(|url| {
+        let origin = url.origin().ascii_serialization();
+        let valid_path = (origin == ORIGIN && url.path().starts_with("/downloads/plugins/"))
+            || (origin == CDN_ORIGIN && url.path().starts_with("/agent2api/plugins/"));
+        valid_path && url.query().is_none()
+    })
+}
+
+pub fn community_wasm_download_url(value: &str) -> bool {
+    trusted_url(value) && url::Url::parse(value).is_ok_and(|url| {
+        url.origin().ascii_serialization() == ORIGIN
+            && url.path() == "/api/plugins/community-wasm/download"
+    })
+}
+
+pub fn community_plugins_download_url(value: &str) -> bool {
+    trusted_url(value) && url::Url::parse(value).is_ok_and(|url| {
+        url.origin().ascii_serialization() == ORIGIN
+            && matches!(
+                url.path(),
+                "/api/plugins/community-plugins/download" | "/api/plugins/community-wasm/download"
+            )
+    })
+}
+
 pub fn release_page(value: &str) -> String {
     if url::Url::parse(value).is_ok_and(|url| {
         url.origin().ascii_serialization() == ORIGIN && url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
@@ -148,11 +178,12 @@ pub async fn request(
     if !trusted_url(value) { return Err(UpdateError::new("更新只允许访问 Agent2API 官网")); }
     let download = download_url(value);
     let valid: fn(&str) -> bool = if api_url(value) { api_url }
+        else if plugin_download_url(value) { plugin_download_url }
         else if download_url(value) { download_url }
         else { trusted_url };
     let mut last_error = "无法连接官网更新服务".to_string();
-    for (_, proxy) in client::resolve_egress_candidates().map_err(UpdateError::new)? {
-        let http = egress::resolved_client(proxy.as_ref(), false, "", &[]).map_err(UpdateError::new)?;
+    for (_, target) in client::resolve_egress_candidates().map_err(UpdateError::new)? {
+        let http = egress::resolved_client(target.proxy(), target.system_proxy(), "", &[]).map_err(UpdateError::new)?;
         let attempt = async {
             let mut target = url::Url::parse(value).map_err(|_| UpdateError::new("官网更新地址无效"))?;
             for _ in 0..10 {
@@ -194,7 +225,8 @@ pub async fn fetch_bytes(value: &str, limit: usize) -> Result<Vec<u8>, UpdateErr
         if origin == ORIGIN {
             url.path().starts_with("/plugin-assets/") || url.path().starts_with("/api/media/")
         } else if origin == CDN_ORIGIN {
-            url.path().starts_with("/advertisements/") && url.query().is_none()
+            (url.path().starts_with("/advertisements/") || url.path().starts_with("/agent2api/community-icons/"))
+                && url.query().is_none()
         } else {
             false
         }
@@ -248,4 +280,34 @@ pub async fn fetch_json_with_fallback(
         }
     }
     fetch_json(fallback_api_url, timeout_ms).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_download_url_matches_official_and_cdn_plugin_paths_only() {
+        assert!(plugin_download_url(
+            "https://cdn.agent2api.dev/agent2api/plugins/agent2api-task-newapi-login-checkin/task-newapi-login-checkin-v1.0.0-beta.1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/agent2api-task-newapi-login-checkin-1.0.0-beta.1-task-script.zip"
+        ));
+        assert!(plugin_download_url(
+            "https://agent2api.dev/downloads/plugins/agent2api-task-newapi-login-checkin/task-newapi-login-checkin-v1.0.0-beta.1/agent2api-task-newapi-login-checkin-1.0.0-beta.1-task-script.zip"
+        ));
+        assert!(!plugin_download_url(
+            "https://cdn.agent2api.dev/agent2api/installers/aimod-cc/Agent2API/v3.6.0/abc/app.dmg"
+        ));
+        assert!(!plugin_download_url(
+            "https://agent2api.dev/plugin-assets/demo.png"
+        ));
+        assert!(!plugin_download_url(
+            "https://cdn.agent2api.dev/advertisements/banner.png"
+        ));
+        assert!(!plugin_download_url(
+            "https://agent2api.dev/downloads/plugins/demo/v1/demo.zip?foo=1"
+        ));
+        assert!(!plugin_download_url(
+            "https://example.com/downloads/plugins/demo/v1/demo.zip"
+        ));
+    }
 }

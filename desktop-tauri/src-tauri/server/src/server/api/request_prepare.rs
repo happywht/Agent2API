@@ -159,7 +159,7 @@ fn validate_compact_access(state: &ServerState, model: &str, scope: Option<&KeyS
     let models = crate::server::core::providers::catalog::models_response(state.store(), scope);
     if models.get("data").and_then(Value::as_array).is_some_and(|items| items.iter().any(|item|
         item.get("id").and_then(Value::as_str).is_some_and(|id| compact_routes::model_key(id) == compact_routes::model_key(model))
-            && item.get("kind").and_then(Value::as_str) != Some("image"))) {
+            && !matches!(item.get("kind").and_then(Value::as_str), Some("image") | Some("embedding") | Some("rerank") | Some("decision")))) {
         return Ok(());
     }
     Err(GatewayError::with_status(404, format!("压缩路由中的模型「{model}」当前不可用，或不在这把网关 Key 允许的模型与提供商范围内；未回退原模型"))
@@ -173,11 +173,12 @@ pub(super) async fn record_started(
     model: &str,
     client_model: &str,
     reasoning: &str,
+    client_protocol: &str,
     source: &RequestSource,
     is_test: bool,
 ) {
     // 进行中行写入与调用方创建断线守卫之间不能留下可取消的等待窗口。
     blocking::in_place(|| {
-        stats.record_started(id, ts, model, client_model, reasoning, source, is_test);
+        stats.record_started(id, ts, model, client_model, reasoning, client_protocol, source, is_test);
     });
 }

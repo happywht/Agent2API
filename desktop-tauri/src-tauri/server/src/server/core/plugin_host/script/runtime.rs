@@ -51,6 +51,14 @@ pub fn known_provider(provider: &str) -> bool {
                 .iter()
                 .any(|package| package.providers.iter().any(|id| id == provider))
         })
+        || super::identities::shared_db()
+            .and_then(|db| super::identities::load_from_db(&db))
+            .is_some_and(|synced| {
+                synced
+                    .packages
+                    .values()
+                    .any(|record| record.aliases.values().any(|id| id == provider))
+            })
 }
 
 pub fn provider_state(provider: &str) -> Option<&'static str> {
@@ -119,11 +127,9 @@ pub fn provider_icons() -> Value {
     Value::Object(icons)
 }
 
-pub fn snapshot() -> Value {
-    let registry = super::storage::read();
+fn build_installed_items(registry: &Result<Registry, String>) -> Vec<Value> {
     let names = super::icons::names();
-    let current = host().map(|host| host.status());
-    let items: Vec<Value> = registry.as_ref().map(|registry| registry.packages.iter().map(|package| {
+    registry.as_ref().map(|registry| registry.packages.iter().map(|package| {
         let metadata = super::catalog::package_metadata(package);
         json!({
             "id": package.id, "name": package.name, "version": package.version,
@@ -132,7 +138,7 @@ pub fn snapshot() -> Value {
             "publisher": metadata["publisher"], "magpieOfficial": metadata["magpieOfficial"],
             "magpieRecommended": metadata["magpieRecommended"], "summary": metadata["summary"],
             "repository": metadata["repository"], "repositoryUrl": metadata["repositoryUrl"],
-            "stars": metadata["stars"], "starsAt": metadata["starsAt"],
+            "stars": metadata["stars"], "starsAt": metadata["starsAt"], "downloads": metadata["downloads"],
             "source": package.source, "checkinAllowed": true,
             "settingsSchema": package.settings_schema,
             "enabled": package.enabled, "installedAt": package.installed_at,
@@ -144,10 +150,17 @@ pub fn snapshot() -> Value {
                 "loaded": package.enabled && plugin_host::startup::provider(id).is_some_and(|state| state.available)
                     && package_for_provider(id).as_deref() == Some(package.id.as_str()),
             })).collect::<Vec<_>>(),
+            "providerAliases": super::identities::package_aliases(package),
             "running": package.enabled && plugin_host::startup::status(&package.id)
                 .is_some_and(|status| status.phase == plugin_host::startup::Phase::Ready),
         })
-    }).collect()).unwrap_or_default();
+    }).collect()).unwrap_or_default()
+}
+
+pub fn snapshot() -> Value {
+    let registry = super::storage::read();
+    let current = host().map(|host| host.status());
+    let items = build_installed_items(&registry);
     super::catalog::ensure_loaded();
     super::icons::wake_recommendations();
     let mut recommendations = super::catalog::recommendations();
@@ -156,10 +169,66 @@ pub fn snapshot() -> Value {
     }
     json!({
         "runtime": super::bun::snapshot(), "packages": items, "operation": super::operations::operation(),
+        "identities": super::identities::snapshot_json(),
         "error": registry.err(), "hostError": current.and_then(|state| state.last_error),
         "recommended": recommendations[0], "recommendations": recommendations,
         "updates": super::updates::snapshot(), "catalog": super::catalog::status(),
     })
+}
+
+/// 仅返回已安装脚本插件与目录状态摘要，不携带数百条未安装的推荐仓库清单。
+pub fn snapshot_installed() -> Value {
+    let registry = super::storage::read();
+    let current = host().map(|host| host.status());
+    let items = build_installed_items(&registry);
+    super::catalog::ensure_loaded();
+    json!({
+        "runtime": super::bun::snapshot(), "packages": items, "operation": super::operations::operation(),
+        "identities": super::identities::snapshot_json(),
+        "error": registry.err(), "hostError": current.and_then(|state| state.last_error),
+        "recommended": Value::Null, "recommendations": [],
+        "recommendationCount": super::catalog::recommendation_count(),
+        "updates": super::updates::snapshot(), "catalog": super::catalog::status(),
+    })
+}
+
+/// 仅返回脚本插件商店推荐目录（供按需加载 `scope=store` 使用）。
+pub fn snapshot_store() -> Value {
+    super::catalog::ensure_loaded();
+    super::icons::wake_recommendations();
+    let mut recommendations = super::catalog::recommendations();
+    for item in recommendations.as_array_mut().into_iter().flatten() {
+        item["icon"] = json!(super::icons::recommended(item));
+    }
+    json!({
+        "recommended": recommendations[0],
+        "recommendations": recommendations,
+        "catalog": super::catalog::status(),
+    })
+}
+
+/// 轻量角标同步所需的脚本包 id 列表与更新状态（不读图标与推荐目录）。
+pub fn badge_snapshot() -> Value {
+    let packages: Vec<Value> = super::storage::read()
+        .map(|registry| {
+            registry
+                .packages
+                .into_iter()
+                .map(|package| json!({ "id": package.id }))
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "packages": packages,
+        "updates": super::updates::snapshot(),
+    })
+}
+
+/// 统计脚本生态总条数（已安装 + 去重后的未安装推荐），供左侧边栏角标精准显示。
+pub fn store_counts() -> (usize, usize, usize, usize) {
+    super::catalog::ensure_loaded();
+    let installed = super::storage::read().ok().map(|reg| reg.packages).unwrap_or_default();
+    super::catalog::ecosystem_counts(&installed)
 }
 
 pub fn provider_label(id: &str) -> String {
@@ -175,13 +244,23 @@ pub(in crate::server::core::plugin_host) fn package_names(registry: &Registry) -
 
 pub async fn start(store: AccountStore) -> Result<(), String> {
     let mut registry = super::storage::read()?;
+    if let Some(db) = store.database() {
+        if super::identities::reconcile_on_startup(&mut registry, db) {
+            let _ = super::storage::save(&registry);
+        }
+    }
     if !registry.packages.is_empty() {
         super::icons::spawn();
     }
     revoke_ownership_sources(&registry);
     plugin_host::startup::configure_scripts(&registry);
     let ids: Vec<_> = registry.packages.iter().filter(|package| package.enabled).map(|package| package.id.clone()).collect();
-    if ids.is_empty() { return Ok(()); }
+    if ids.is_empty() {
+        if let Some(db) = store.database() {
+            super::identities::sync_to_db(&registry, db);
+        }
+        return Ok(());
+    }
     let loading = plugin_host::startup::begin(ids, plugin_host::startup::Phase::Runtime);
     let executable = match super::bun::ensure().await {
         Ok(executable) => executable,
@@ -202,6 +281,9 @@ pub async fn start(store: AccountStore) -> Result<(), String> {
     }
     revoke_ownership_sources(&registry);
     super::storage::save(&registry)?;
+    if let Some(db) = store.database() {
+        super::identities::sync_to_db(&registry, db);
+    }
     super::icons::wake(false);
     Ok(())
 }
@@ -269,6 +351,7 @@ async fn prepare_inner(
     if enabled.is_empty() {
         return Ok((None, None, Vec::new(), HashMap::new(), HashMap::new()));
     }
+    super::dependencies::ensure_pi_for_enabled(&enabled, &executable).await?;
     let mut entries = Vec::new();
     let names = super::icons::names();
     for package in &enabled {
@@ -328,7 +411,13 @@ async fn prepare_inner(
         startup: Some(attempt.clone()),
         loopback_port: plugin_host::bootstrap::loopback_port(),
         script: true,
-        init_payload: json!({ "packages": entries, "reserved": reserved, "claimed": claimed, "catalogPath": catalog_path }),
+        init_payload: json!({
+            "packages": entries,
+            "reserved": reserved,
+            "claimed": claimed,
+            "catalogPath": catalog_path,
+            "piRuntimeDir": super::dependencies::pi_runtime_dir(),
+        }),
         ..HostOptions::new(executable)
     };
     let callbacks = Arc::new(StoreCallbacks::new(store.clone()));

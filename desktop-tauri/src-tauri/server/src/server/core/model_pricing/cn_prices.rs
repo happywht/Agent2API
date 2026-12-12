@@ -89,6 +89,7 @@ pub fn is_domestic_cn_provider(provider_id: &str) -> bool {
             | "baidu-qianfan"
             | "stepfun-cn"
             | "tencent-tokenhub-cn"
+            | "siliconflow-cn"
             | "huawei-maas"
             | "iflytek"
             | "sensenova"
@@ -116,6 +117,7 @@ pub fn is_domestic_cn_provider(provider_id: &str) -> bool {
             | "moonshot-cn"
             | "stepfun-cn"
             | "tencent-tokenhub-cn"
+            | "siliconflow-cn"
             | "sensenova"
     ) {
         return true;
@@ -138,7 +140,10 @@ pub fn is_domestic_cn_provider(provider_id: &str) -> bool {
         "dashscope.aliyuncs.com",
         "token-plan-cn.xiaomimimo.com",
         ".lkeap.cloud.tencent.com",
+        "tokenhub.tencentmaas.com",
         ".sensenova.cn",
+        "api.stepfun.com",
+        ".siliconflow.cn",
         "qianfan.baidubce.com",
         "spark-api-open.xf-yun.com",
         "maas-api.cn-",

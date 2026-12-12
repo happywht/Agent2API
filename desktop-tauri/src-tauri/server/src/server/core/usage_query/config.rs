@@ -38,7 +38,12 @@ fn connection(proxy: &Value) -> Value {
         let all = proxy.get("all").and_then(Value::as_bool) != Some(false);
         let ids = proxy.get("proxyIds").and_then(Value::as_array);
         let candidates: Vec<_> = proxy_pool::raw_items().into_iter().filter(|item| {
-            proxy_pool::is_enabled(item) && (all || ids.is_some_and(|ids| ids.iter().any(|id| Some(id) == item.get("id"))))
+            proxy_pool::is_enabled(item)
+                && (if all {
+                    crate::server::core::proxy_rotate::entry_ready(item).is_ok()
+                } else {
+                    ids.is_some_and(|ids| ids.iter().any(|id| Some(id) == item.get("id")))
+                })
         }).map(|item| connection(&json!({ "source": "pool", "proxyId": item["id"] }))).collect();
         return json!({ "source": "rotate", "candidates": candidates });
     }
@@ -71,7 +76,11 @@ fn reading(record: &StoredAccount) -> Value {
     }
     if let Some(fields) = provider.as_object() {
         reading["provider"] = select(fields, &["id", "balanceScheme", "protocol", "headers", "urlSuffix"]);
-        if record.get("baseUrl").and_then(Value::as_str).is_none_or(|value| value.trim().is_empty()) {
+        let account_base = record.get("baseUrl").and_then(Value::as_str);
+        if let Some(effective) = custom_providers::balance_scheme_for_account(&provider_id, account_base) {
+            reading["provider"]["balanceScheme"] = Value::String(effective);
+        }
+        if account_base.is_none_or(|value| value.trim().is_empty()) {
             reading["provider"]["baseUrl"] = provider["baseUrl"].clone();
         }
     }

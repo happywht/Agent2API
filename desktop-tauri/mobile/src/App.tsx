@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { store, useStore } from './core/store'
+import { ConnectionBanner } from './ui/ConnectionBanner'
 import { NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
 import { AddAccountSheet } from './views/CheckinAndAddSheets'
@@ -13,6 +14,7 @@ import { KeysView } from './views/KeysView'
 import { ModelsView } from './views/ModelsView'
 import { NavCustomizerSheet } from './views/NavCustomizerSheet'
 import { RoutingView } from './views/RoutingView'
+import { ScheduledView } from './views/ScheduledView'
 import {
   ForwardingConfigSheet,
   LogsSheet,
@@ -23,7 +25,10 @@ import {
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
 import { PricingSheet } from './views/PricingSheet'
+import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
+import { MobileClaimVerificationNotice } from './views/MobileClaimVerificationNotice'
+import { MobileTaskCaptchaNotice } from './views/MobileTaskCaptchaNotice'
 
 function ActiveSheetHost() {
   const { sheet } = useStore()
@@ -51,6 +56,8 @@ function ActiveSheetHost() {
       return <LogsSheet onClose={close} />
     case 'forwarding-config':
       return <ForwardingConfigSheet onClose={close} />
+    case 'usage-schedule':
+      return <UsageScheduleSheet onClose={close} />
     case 'password':
       return <PasswordSheet onClose={close} />
     case 'notifications':
@@ -128,6 +135,7 @@ export function App() {
     return (
       <>
         <AuthGateView mode={authLost} />
+        <ConnectionBanner />
         <ActiveSheetHost />
         <ToastHost />
       </>
@@ -138,12 +146,16 @@ export function App() {
     <>
       {tab === 'dashboard' ? <DashboardView /> : null}
       {tab === 'checkin' ? <CheckinView /> : null}
+      {tab === 'scheduled' ? <ScheduledView /> : null}
       {tab === 'accounts' ? <AccountsView /> : null}
       {tab === 'models' ? <ModelsView /> : null}
       {tab === 'routing' ? <RoutingView /> : null}
       {tab === 'keys' ? <KeysView /> : null}
       {tab === 'chat' ? <ChatView /> : null}
       {tab === 'settings' ? <SettingsView /> : null}
+      <ConnectionBanner />
+      <MobileClaimVerificationNotice />
+      <MobileTaskCaptchaNotice />
       <NavigationDock />
       <ActiveSheetHost />
       <ToastHost />

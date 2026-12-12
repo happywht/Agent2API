@@ -6,6 +6,7 @@ import type { MaintenanceItem, MaintenanceRun, MaintenanceRunStatus, Maintenance
 export function maintenanceLabel(id: MaintenanceTaskId): string {
   switch (id) {
     case 'credentialMaintenance': return t('凭证维护')
+    case 'accountWarmup': return t('账号预热')
     case 'modelRefresh': return t('模型目录更新')
     case 'updateCheck': return t('软件检查更新')
     case 'pluginCatalogCheck': return t('社区插件检查')
@@ -16,6 +17,7 @@ export function maintenanceLabel(id: MaintenanceTaskId): string {
 export function maintenanceDescription(id: MaintenanceTaskId): string {
   switch (id) {
     case 'credentialMaintenance': return t('仅维护过期或即将过期的凭证')
+    case 'accountWarmup': return t('按周期或满额状态发送极简对话，提前启动每周或 5 小时重置倒计时')
     case 'modelRefresh': return t('逐个提供商更新模型目录，模型基础信息单独列出结果')
     case 'updateCheck': return t('定期向官网检查软件新版本；与「更新设置」同步')
     case 'pluginCatalogCheck': return t('刷新社区插件目录并检查更新，支持自动升级已签名插件')
@@ -24,6 +26,7 @@ export function maintenanceDescription(id: MaintenanceTaskId): string {
 }
 
 export function maintenanceActionLabel(id: MaintenanceTaskId): string {
+  if (id === 'accountWarmup') return t('立即预热')
   return id === 'modelRefresh' ? t('立即更新') : t('立即检查')
 }
 
@@ -35,7 +38,22 @@ export const statusLabel = (status: MaintenanceRunStatus): string => ({
 export const statusTone = (status: MaintenanceRunStatus): 'success' | 'warning' | 'destructive' | 'outline' =>
   status === 'completed' ? 'success' : status === 'partial' || status === 'interrupted' ? 'warning' : status === 'failed' ? 'destructive' : 'outline'
 export const resultLabel = (status: MaintenanceItem['status']): string => status === 'refreshed' ? t('成功') : status === 'failed' ? t('失败') : t('跳过')
-export const stamp = (value: number | null | undefined): string => value ? new Date(value).toLocaleString() : '—'
+export const stamp = (value: number | null | undefined): string => value ? new Date(value).toLocaleString(typeof document === 'undefined' ? undefined : document.documentElement.lang || undefined) : '—'
+export function shortStamp(value: number | null | undefined): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const hhmm = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  if (
+    date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate()
+  ) {
+    return hhmm
+  }
+  return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${hhmm}`
+}
 export const duration = (value: number | null | undefined): string => value == null ? '—' : t('{n} 秒', { n: Number((value / 1000).toFixed(1)) })
 export const hasFailures = (run: MaintenanceRun): boolean => run.failed > 0 || run.metadata?.status === 'failed'
 
@@ -105,6 +123,10 @@ export function itemChange(item: MaintenanceItem, taskId: MaintenanceTaskId): st
   const label = item.changeLabel
   if (!label) return item.status === 'refreshed' ? t('已完成') : t('未变更')
   switch (label) {
+    case '已启动倒计时': return t('已启动倒计时')
+    case '已跳过': return t('已跳过')
+    case '冷却中': return t('冷却中')
+    case '预热失败': return t('预热失败')
     case '已是最新': return t('已是最新')
     case '检查失败': return t('检查失败')
     case '拉取失败': return t('拉取失败')

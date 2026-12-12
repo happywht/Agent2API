@@ -82,6 +82,7 @@ mod report;
 mod cache_report;
 mod counts;
 mod filters_cache;
+mod origin_daily_cache;
 mod model_recency;
 mod routing;
 mod trace;
@@ -95,6 +96,11 @@ mod lifecycle;
 mod writer;
 pub(crate) use writer::LimiterEvent;
 mod sql;
+mod local_direct;
+pub use local_direct::{
+    LocalDirectAgentStats, LocalDirectFileState, LocalDirectIngestItem, LocalDirectIngestReport,
+    LocalDirectReasoningCandidate, LocalDirectRef,
+};
 #[cfg(test)]
 mod tests;
 
@@ -102,6 +108,97 @@ pub use source::{ApiKeyIdentity, RequestSource};
 pub fn request_date_bounds(start: NaiveDate, end: NaiveDate) -> Option<(i64, i64)> {
     let next = end.succ_opt()?;
     Some((clock::local_midnight_ms(start), clock::local_midnight_ms(next)))
+}
+
+/// 积分报表的区间（闭合的本地日期），口径与请求报表一致 —— 除了 `all`：
+/// 请求聚合长期保留，而积分快照只留 `credit_snapshots::RETENTION_DAYS` 天，
+/// 所以 `all` 的起点取**快照表里最早的一天**（快照只从开始采集那天才有，
+/// 在此之前没有任何读数）。快照表还没建时按「今天往前 29 天」给一个合法区间。
+fn credit_range(
+    conn: &rusqlite::Connection,
+    range: &str,
+    today: NaiveDate,
+    custom: Option<(NaiveDate, NaiveDate)>,
+) -> rusqlite::Result<Option<(NaiveDate, NaiveDate)>> {
+    use chrono::Duration as ChronoDuration;
+    // `report::RANGE_ALL` 是 report 模块的私有常量（上游只导出了 RANGE_CUSTOM）；
+    // 这里比较字面量而不是去改它的可见性：对上游的 diff 越小越好
+    if range == "all" {
+        // 起点要同时考虑明细和日报：明细会被裁剪（90 天），但日报保留更久。
+        // 只取明细最早时间会把已裁剪的日报排除在「all」之外。
+        let from_raw = crate::server::core::credit_snapshots::first_snapshot_ts(conn)?
+            .map(clock::day_of);
+        let from_daily = crate::server::core::credit_snapshots::first_daily_day(conn)?;
+        let first = match (from_raw, from_daily) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => today - ChronoDuration::days(29),
+        };
+        return Ok(Some((first, today)));
+    }
+    let (start_key, end_key) = report::range_bounds(range, &std::collections::BTreeMap::new(), today, custom);
+    let pair = match (
+        NaiveDate::parse_from_str(&start_key, "%Y-%m-%d").ok(),
+        NaiveDate::parse_from_str(&end_key, "%Y-%m-%d").ok(),
+    ) {
+        (Some(start), Some(end)) => Some((start, end)),
+        _ => None,
+    };
+    Ok(pair)
+}
+
+/// 区间内每一天的 `request_daily.account_stats` 里留下的「账号 id → 展示名」。
+/// 同一账号在多天里留了不同的名字时取**最近一天**的（账号改过名）。
+/// 与 `report::build_accounts` 是同一来源，所以积分报表和请求报表里的账号名对得上。
+fn account_names(
+    conn: &rusqlite::Connection,
+    start_key: &str,
+    end_key: &str,
+) -> rusqlite::Result<std::collections::BTreeMap<String, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT account_stats FROM request_daily WHERE date >= ?1 AND date <= ?2 ORDER BY date ASC",
+    )?;
+    let rows = stmt.query_map([start_key, end_key], |row| row.get::<_, String>(0))?;
+    let mut names = std::collections::BTreeMap::new();
+    for text in rows {
+        // 某一天的 JSON 坏了不该拖垮整张报表：那天的名字不要就是了
+        let Ok(accounts) = serde_json::from_str::<Vec<record::AccountAccum>>(&text?) else {
+            continue;
+        };
+        for account in accounts {
+            if account.account_id.is_empty() || account.account_name.is_empty() {
+                continue;
+            }
+            // 按日期升序遍历，后一天的同名条目覆盖前一天：留下的是最近一次的快照名
+            names.insert(account.account_id, account.account_name);
+        }
+    }
+    // 回退：对 request_daily 里没出现过的账号，从 accounts 表的 data JSON 里读展示名。
+    // 这样「只在其他客户端消耗了积分、没有网关请求」的账号也能显示可识别的名字。
+    let mut fallback = conn.prepare("SELECT id, data FROM accounts")?;
+    let rows = fallback.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, data) = row?;
+        if names.contains_key(&id) {
+            continue;
+        }
+        if let Ok(record) = serde_json::from_str::<Value>(&data) {
+            // 按上游的统一口径：displayName → name → nickname → email → id
+            let name = record.get("displayName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| record.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                .or_else(|| record.get("nickname").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                .or_else(|| record.get("email").and_then(Value::as_str).filter(|s| !s.is_empty()));
+            if let Some(name) = name {
+                names.insert(id, name.to_string());
+            }
+        }
+    }
+    Ok(names)
 }
 
 use std::path::PathBuf;
@@ -130,8 +227,9 @@ use report::{entry_json, list_entry_json, provider_label, CACHE_WINDOWS};
 use maintenance::VacuumStatus;
 pub use maintenance::CompactStart;
 pub use record::{
-    AttemptDetail, NewRequestEntry, RequestEntry, RequestQuery, RetryEvent,
-    RunningProgress, SensitiveHit, DEFAULT_LIMIT, MAX_LIMIT, MAX_RAW_ROWS,
+    AttemptDetail, NewRequestEntry, PrivacyHit, RequestEntry, RequestQuery, RetryEvent,
+    RunningProgress, SensitiveHit, SummaryMode, DEFAULT_LIMIT, MAX_LIMIT, MAX_MODEL_CHARS,
+    MAX_RAW_ROWS,
 };
 
 /// 报表的**明细窗口**：从明细读行时按它下界，不必把整张明细表读回内存。
@@ -233,6 +331,9 @@ pub struct RequestStats {
     model_recency: Arc<model_recency::ModelRecency>,
     counts: counts::CountsCache,
     filters_cache: filters_cache::FilterOptionsCache,
+    origin_daily_cache: origin_daily_cache::OriginDailyCache,
+    /// 本进程内已写入 `requests` 表的在途请求 ID（仅用于在关闭明细记录的瞬间，让已开始的在途行仍能正常收尾）。
+    logged_running: Mutex<std::collections::HashSet<String>>,
 }
 
 impl RequestStats {
@@ -275,6 +376,8 @@ impl RequestStats {
             model_recency: Arc::new(model_recency::ModelRecency::default()),
             counts: counts::CountsCache::default(),
             filters_cache: filters_cache::FilterOptionsCache::new(),
+            origin_daily_cache: origin_daily_cache::OriginDailyCache::default(),
+            logged_running: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -381,9 +484,65 @@ impl RequestStats {
         RetentionBounds::of(self.retention())
     }
 
-    /// 仅调试模式开启时保存完整下游正文，读写与明细查询分离。
+    pub fn request_log_enabled(&self) -> bool {
+        self.retention().request_log_enabled
+    }
+
+    pub(crate) fn should_update_running(&self, id: &str) -> bool {
+        self.retention().request_log_enabled || self.has_logged_running(id)
+    }
+
+    pub(super) fn note_logged_running(&self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        self.logged_running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id.to_string());
+    }
+
+    pub(super) fn has_logged_running(&self, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        self.logged_running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(id)
+    }
+
+    pub(super) fn take_logged_running(&self, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        self.logged_running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(id)
+    }
+
+    pub(super) fn clear_logged_running(&self, entries: &[RequestEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut set = self
+            .logged_running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for entry in entries {
+            if !entry.id.is_empty() {
+                set.remove(&entry.id);
+            }
+        }
+    }
+
+    /// 仅调试模式且请求明细记录开启时保存完整下游正文，读写与明细查询分离。
     /// 按留存条数淘汰旧正文，保存失败不影响请求记账。
     pub fn store_raw(&self, id: &str, ts: i64, request_body: Option<&str>, response_body: Option<&str>) {
+        if !self.retention().request_log_enabled {
+            return;
+        }
         let id = id.trim();
         if id.is_empty() {
             return;
@@ -455,46 +614,210 @@ impl RequestStats {
         range: &str,
         custom: Option<(NaiveDate, NaiveDate)>,
         api_key: Option<&str>,
+        client: Option<&str>,
+        origin: Option<&str>,
     ) -> Value {
         let now = clock::now_ms();
+        let origin_filter = aggregate::normalize_origin_filter(origin);
         let windows: Vec<i64> = CACHE_WINDOWS.iter().map(|(_, ms)| *ms).collect();
         let loaded = {
             let guard = self.guard();
             self.with_conn(&guard, |conn| {
-                let daily = daily::select_daily_map(conn)?;
+                let has_local_direct = local_direct::has_local_direct_requests(conn);
+                let daily = match origin_filter {
+                    None => Arc::new(daily::select_daily_map(conn)?),
+                    Some(origin_val) if !has_local_direct => {
+                        if origin_val == record::ORIGIN_GATEWAY {
+                            Arc::new(daily::select_daily_map(conn)?)
+                        } else {
+                            Arc::new(std::collections::BTreeMap::new())
+                        }
+                    }
+                    Some(origin_val) => {
+                        let database = crate::server::db::query_cache_generation();
+                        self.origin_daily_cache.get_or_load(conn, database, origin_val)?
+                    }
+                };
                 // 四档命中率在 SQL 侧聚合（一次索引扫描出四组合计）
-                let cache_totals = sql::sum_cache_windows(conn, now, &windows)?;
+                let cache_totals = sql::sum_cache_windows(conn, now, &windows, origin_filter)?;
                 // 报表侧排除模型测试（见 `select_summary_rows` 的说明）：
                 // 趋势图与排行回答的是「真实流量长什么样」
-                let entries = sql::select_summary_rows(conn, now - SUMMARY_WINDOW_MS, now)?;
-                Ok((daily, cache_totals, entries))
+                let entries = sql::select_summary_rows(conn, now - SUMMARY_WINDOW_MS, now, origin_filter)?;
+                Ok((daily, cache_totals, entries, has_local_direct))
             })
         };
-        let (daily, cache_totals, entries) = loaded.unwrap_or_default();
-        let mut summary = summarize(&daily, &cache_totals, &entries, range, now, custom);
+        let (daily, cache_totals, entries, has_local_direct) = loaded.unwrap_or_default();
+        let mut summary = summarize(daily.as_ref(), &cache_totals, &entries, range, now, custom);
+        if let Some(rows) = summary.get_mut("accounts").and_then(Value::as_array_mut) {
+            let missing: Vec<String> = rows
+                .iter()
+                .filter_map(|row| {
+                    let id = row.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    let provider = row.get("provider").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    (!id.is_empty() && provider.is_empty()).then(|| id.to_string())
+                })
+                .collect();
+            if !missing.is_empty() {
+                let resolved = {
+                    let guard = self.guard();
+                    self.with_conn(&guard, |conn| daily::resolve_account_providers(conn, &missing))
+                }
+                .unwrap_or_default();
+                for row in rows {
+                    let Some(id) = row.get("id").and_then(Value::as_str).map(str::trim) else {
+                        continue;
+                    };
+                    if let Some(provider) = resolved.get(id) {
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.insert("provider".to_string(), json!(provider));
+                            obj.insert("providerLabel".to_string(), json!(provider_label(provider)));
+                        }
+                    }
+                }
+            }
+        }
         let start = summary["startDate"].as_str().unwrap_or("");
         let end = summary["endDate"].as_str().unwrap_or("");
-        let mut sources = source_report::source_summary(&daily, start, end, api_key);
+        let overview_requests = summary["overview"]["requests"].as_i64().unwrap_or(0);
+        let is_all_range = summary["range"].as_str() == Some("all");
+        let heatmap_range = (!is_all_range)
+            .then(|| {
+                NaiveDate::parse_from_str(start, "%Y-%m-%d")
+                    .ok()
+                    .zip(NaiveDate::parse_from_str(end, "%Y-%m-%d").ok())
+            })
+            .flatten()
+            .and_then(|(start_day, end_day)| {
+                let span_days = (end_day - start_day).num_days() + 1;
+                if !(1..report::HEATMAP_DAYS).contains(&span_days) {
+                    return None;
+                }
+                let start_ms = clock::local_midnight_ms(start_day);
+                let end_ms = clock::local_midnight_ms(end_day.succ_opt()?);
+                if end_ms <= start_ms {
+                    return None;
+                }
+                let slots = 371i64;
+                let guard = self.guard();
+                let raw = self.with_conn(&guard, |conn| {
+                    sql::select_heatmap_buckets(conn, start_ms, end_ms, slots, origin_filter)
+                })?;
+                let mut merged: std::collections::BTreeMap<i64, (i64, i64, f64)> =
+                    std::collections::BTreeMap::new();
+                let mut total_reqs = 0i64;
+                for (idx, reqs, tokens, cost) in raw {
+                    total_reqs += reqs;
+                    let slot = merged.entry(idx).or_insert((0, 0, 0.0));
+                    slot.0 += reqs;
+                    slot.1 += tokens;
+                    slot.2 += cost;
+                }
+                // 若明细已被清理或关闭请求日志导致分桶全空而概览非空，省略 heatmapRange 以便前端平滑回落到按天聚合
+                if total_reqs == 0 && overview_requests > 0 {
+                    return None;
+                }
+                let buckets: Vec<Value> = merged
+                    .into_iter()
+                    .map(|(i, (requests, tokens, cost_usd))| {
+                        json!({ "i": i, "requests": requests, "tokens": tokens, "costUsd": cost_usd })
+                    })
+                    .collect();
+                Some(json!({
+                    "startMs": start_ms,
+                    "endMs": end_ms,
+                    "slots": slots,
+                    "buckets": buckets,
+                }))
+            });
+        let client_models = client.and_then(|client_id| {
+            let start_day = NaiveDate::parse_from_str(start, "%Y-%m-%d").ok()?;
+            let end_day = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
+            let (from_ms, to_ms) = request_date_bounds(start_day, end_day)?;
+            let guard = self.guard();
+            self.with_conn(&guard, |conn| {
+                source_report::select_client_models(conn, from_ms, to_ms, client_id, origin_filter)
+            })
+        });
+        let mut sources = source_report::source_summary(
+            daily.as_ref(),
+            start,
+            end,
+            api_key,
+            client,
+            client_models.as_deref(),
+        );
         let keys = crate::server::core::api_keys::list();
-        if let Some(rows) = sources["apiKeys"].as_array_mut() {
+        let enrich_keys = |rows: &mut Vec<Value>| {
             for row in rows {
                 if row["source"] != "key" { continue; }
                 let entry = keys.iter().find(|key| Some(key.id.as_str()) == row["id"].as_str());
                 row["state"] = json!(match entry { Some(key) if key.enabled => "enabled", Some(_) => "disabled", None => "deleted" });
                 if let Some(key) = entry { row["label"] = json!(key.name); }
             }
+        };
+        if let Some(rows) = sources["apiKeys"].as_array_mut() {
+            enrich_keys(rows);
+        }
+        if let Some(rows) = sources["clientDetail"].get_mut("apiKeys").and_then(Value::as_array_mut) {
+            enrich_keys(rows);
         }
         let pricing = crate::server::core::model_pricing::settings();
         let fx_snap = crate::server::core::model_pricing::fx::current_rate_soon();
         if let Some(target) = summary.as_object_mut() {
+            if let Some(range_hm) = heatmap_range {
+                target.insert("heatmapRange".to_string(), range_hm);
+            }
             target.insert("currency".to_string(), json!(pricing.currency));
             target.insert("exchangeRate".to_string(), json!(fx_snap.rate));
             target.insert("fx".to_string(), fx_snap.to_json(now));
+            target.insert("origin".to_string(), json!(origin_filter.unwrap_or("all")));
+            target.insert("hasLocalDirect".to_string(), Value::Bool(has_local_direct));
         }
         if let (Some(target), Some(sources)) = (summary.as_object_mut(), sources.as_object()) {
             target.extend(sources.clone());
         }
         summary
+    }
+
+    /// 积分报表（`GET /api/stats/credits`）：按账号、按本地自然日给出**实测**的积分
+    /// 消耗，数据来自余额快照（`core::credit_snapshots`）。
+    ///
+    /// 区间口径与 [`Self::usage_summary`] 完全一致：同一套 `range` 白名单、同一个
+    /// `report::range_bounds`、同一个本地日界线 —— 两张报表摆在一起时，「今天」
+    /// 必须是同一段。`all` 以**积分快照**的保留期为准（快照明细只留
+    /// `credit_snapshots::RETENTION_DAYS` 天），而不是请求聚合的最早一天。
+    ///
+    /// 账号的展示名取自 `request_daily.account_stats` 里留下的名字快照（与
+    /// `report::build_accounts` 同一来源），所以积分报表里的账号名与请求报表对得上；
+    /// 区间内没发过请求的账号拿不到名字，前端回落显示 id。
+    ///
+    /// 返回 `None` 只在「快照库不可用」时（路由层给 500）；库里没有快照是正常结果
+    /// （`accounts` 为空、`firstSnapshotAt` 为 null），不是错误。
+    pub fn credit_report(
+        &self,
+        range: &str,
+        custom: Option<(NaiveDate, NaiveDate)>,
+    ) -> Option<Value> {
+        let range = report::normalize_range(range);
+        let today = clock::today();
+        // 两步必须分开：先在统计库的连接上把区间和账号名读出来、**退出闭包**，
+        // 再让 `credit_snapshots` 用它自己的句柄读快照。两处拿到的是同一个 `Db`
+        // 的克隆（同一把连接锁），而在持有连接的闭包里再调一次 `Db::with`
+        // 属于同线程重入 —— 不会死锁，但会直接返回 `None`，报表永远是 500。
+        let bounds = {
+            let guard = self.guard();
+            self.with_conn(&guard, |conn| {
+                let (start, end) = match credit_range(conn, range, today, custom)? {
+                    Some(bounds) => bounds,
+                    // 日期键解析不出日期：只可能是系统时钟被拨到了极端的年份
+                    None => return Ok(None),
+                };
+                let names = account_names(conn, &date_key(start), &date_key(end))?;
+                Ok(Some((names, start, end)))
+            })
+        };
+        let (names, start, end) = bounds.flatten()?;
+        crate::server::core::credit_snapshots::load_report(&names, range, start, end)
     }
 
     pub fn today_request_count(&self) -> Value {
@@ -545,46 +868,169 @@ impl RequestStats {
                     database: crate::server::db::query_cache_generation(),
                     external,
                 };
-                let (total, matched, running) = self.counts.read(&tx, version, &plan)?;
+                let (total, matched, running, summary) = if filter.summary_mode == record::SummaryMode::None {
+                    let (matched, running) = self.counts.read_matching(&tx, version, &plan)?;
+                    let total = if plan.is_empty() { matched } else { 0 };
+                    (total, matched, running, None)
+                } else if filter.list_only {
+                    let base_filter = RequestQuery {
+                        status: None,
+                        stream: None,
+                        event: None,
+                        ..filter.clone()
+                    };
+                    let base_plan = sql::FilterPlan::of(&base_filter);
+                    let summary = self.counts.read_summary(&tx, version, &base_plan, filter.summary_mode)?;
+                    if base_plan == plan {
+                        let total = if base_plan.is_empty() {
+                            summary.total
+                        } else {
+                            self.counts.read_total(&tx, version)?
+                        };
+                        (total, summary.total, summary.running, Some(summary))
+                    } else {
+                        let (total, matched, running) = self.counts.read(&tx, version, &plan)?;
+                        (total, matched, running, Some(summary))
+                    }
+                } else {
+                    let (total, matched, running) = self.counts.read(&tx, version, &plan)?;
+                    (total, matched, running, None)
+                };
+                let local_devices = {
+                    let ids: Vec<&str> = match &page_rows {
+                        PageRows::List(entries) => entries
+                            .iter()
+                            .filter(|row| row.origin == record::ORIGIN_LOCAL_DIRECT && !row.id.is_empty())
+                            .map(|row| row.id.as_str())
+                            .collect(),
+                        PageRows::Full(entries) => entries
+                            .iter()
+                            .filter(|entry| entry.origin == record::ORIGIN_LOCAL_DIRECT && !entry.id.is_empty())
+                            .map(|entry| entry.id.as_str())
+                            .collect(),
+                    };
+                    if ids.is_empty() {
+                        std::collections::HashMap::new()
+                    } else {
+                        local_direct::select_devices_by_request_ids(&tx, &ids)?
+                    }
+                };
                 tx.commit()?;
-                Ok((total, matched, running, page_rows))
+                Ok((total, matched, running, summary, page_rows, local_devices))
             })
         };
-        let (total, matched, running, page_rows) = loaded.unwrap_or((0, 0, 0, PageRows::Full(Vec::new())));
+        let (total, matched, running, summary, page_rows, local_devices) = loaded.unwrap_or((
+            0,
+            0,
+            0,
+            None,
+            PageRows::Full(Vec::new()),
+            std::collections::HashMap::new(),
+        ));
         let pricing = crate::server::core::model_pricing::settings();
         let fx_snap = crate::server::core::model_pricing::fx::current_rate_soon();
-        let rows: Vec<Value> = match page_rows {
-            PageRows::List(entries) => entries.iter().map(|row| list_entry_json(row, &pricing)).collect(),
-            PageRows::Full(entries) => entries.iter().map(|entry| entry_json(entry, &pricing)).collect(),
+        let attach_device = |mut value: Value, origin: &str, id: &str| {
+            if origin == record::ORIGIN_LOCAL_DIRECT {
+                if let Some((device_id, device_name)) = local_devices.get(id) {
+                    if let Some(object) = value.as_object_mut() {
+                        if !device_id.is_empty() {
+                            object.insert("deviceId".into(), Value::String(device_id.clone()));
+                        }
+                        if !device_name.is_empty() {
+                            object.insert("deviceName".into(), Value::String(device_name.clone()));
+                        }
+                    }
+                }
+            }
+            value
         };
-        json!({
+        let rows: Vec<Value> = match page_rows {
+            PageRows::List(entries) => entries
+                .iter()
+                .map(|row| attach_device(list_entry_json(row, &pricing), &row.origin, &row.id))
+                .collect(),
+            PageRows::Full(entries) => entries
+                .iter()
+                .map(|entry| attach_device(entry_json(entry, &pricing), &entry.origin, &entry.id))
+                .collect(),
+        };
+        let mut response = json!({
             "entries": rows,
             "total": total,
             "matched": matched,
             "running": running,
             "currency": pricing.currency,
             "exchangeRate": fx_snap.rate,
-        })
+            "requestLogEnabled": self.retention().request_log_enabled,
+        });
+        if let Some(summary) = summary {
+            response["summary"] = json!({
+                "total": summary.total,
+                "completed": summary.completed,
+                "ok": summary.ok,
+                "failed": summary.failed,
+                "running": summary.running,
+                "stream": summary.stream,
+                "nonStream": summary.non_stream,
+                "retried": summary.retried,
+                "sensitive": summary.sensitive,
+                "privacy": summary.privacy,
+                "costUsd": summary.cost_usd,
+            });
+        }
+        response
     }
 
     /// 按 `rowId` 或 `id` (+ 可选 `ts`) 读取单条请求的完整详情（含选路快照 / 尝试明细 / 敏感词 / 识别证据）。
     pub fn request_detail(&self, row_id: Option<i64>, id: Option<&str>, ts: Option<i64>) -> Option<Value> {
         let loaded = {
             let guard = self.guard();
-            self.with_conn(&guard, |conn| match row_id.filter(|value| *value > 0) {
-                Some(row_id) => sql::select_detail_by_row_id(conn, row_id),
-                None => match id.map(str::trim).filter(|value| !value.is_empty()) {
-                    Some(id) => sql::select_detail_by_id(conn, id, ts),
-                    None => Ok(None),
-                },
+            self.with_conn(&guard, |conn| {
+                let row = match row_id.filter(|value| *value > 0) {
+                    Some(row_id) => sql::select_detail_by_row_id(conn, row_id)?,
+                    None => match id.map(str::trim).filter(|value| !value.is_empty()) {
+                        Some(id) => sql::select_detail_by_id(conn, id, ts)?,
+                        None => None,
+                    },
+                };
+                let Some((row_id, entry)) = row else {
+                    return Ok(None);
+                };
+                let local_ref = if entry.origin == record::ORIGIN_LOCAL_DIRECT {
+                    local_direct::select_ref_by_request_id(conn, &entry.id)?
+                } else {
+                    None
+                };
+                Ok(Some((row_id, entry, local_ref)))
             })
         }?;
-        let (row_id, entry) = loaded?;
+        let (row_id, entry, local_ref) = loaded?;
         let pricing = crate::server::core::model_pricing::settings();
         let mut value = entry_json(&entry, &pricing);
         if let Some(object) = value.as_object_mut() {
             object.insert("rowId".to_string(), json!(row_id));
             object.insert("detailsLoaded".to_string(), Value::Bool(true));
+            if let Some(local_ref) = local_ref {
+                if !local_ref.device_id.is_empty() {
+                    object.insert("deviceId".to_string(), Value::String(local_ref.device_id.clone()));
+                }
+                if !local_ref.device_name.is_empty() {
+                    object.insert("deviceName".to_string(), Value::String(local_ref.device_name.clone()));
+                }
+                object.insert("localDirect".to_string(), json!({
+                    "agentId": local_ref.agent_id,
+                    "rootKind": local_ref.root_kind,
+                    "conversationId": local_ref.conversation_id,
+                    "conversationTitle": local_ref.conversation_title,
+                    "workspaceUri": local_ref.workspace_uri,
+                    "stepIndex": local_ref.step_index,
+                    "responseId": local_ref.response_id,
+                    "transcriptPath": local_ref.transcript_path,
+                    "dbPath": local_ref.db_path,
+                    "deviceId": local_ref.device_id,
+                    "deviceName": local_ref.device_name,
+                }));
+            }
         }
         Some(value)
     }
@@ -602,31 +1048,103 @@ impl RequestStats {
         if let Some(cached) = self.filters_cache.read_fast(database, requests) {
             return cached;
         }
+        enum LoadedFilters {
+            Cached(Value),
+            Raw {
+                external: i64,
+                dirty_gen: u64,
+                models: Vec<String>,
+                providers: Vec<String>,
+                sources: sql::RawSourceFilterOptions,
+            },
+        }
         let loaded = self.with_conn(&guard, |conn| {
-            self.filters_cache.read_or_compute(conn, database, requests, MAX_FILTER_OPTIONS, |conn| {
-                let (models, providers) = sql::select_filter_options(conn, MAX_FILTER_OPTIONS)?;
-                let mut sources = sql::source_filter_options(conn, MAX_FILTER_OPTIONS)?;
-                if let Some(clients) = sources["clients"].as_array_mut() {
-                    for client in clients {
-                        client["label"] = json!(crate::server::core::client::display_name(
-                            client["value"].as_str().unwrap_or(""),
-                            client["label"].as_str().unwrap_or(""),
-                        ));
-                    }
+            match self.filters_cache.check_or_ticket(conn, database, requests)? {
+                Ok(cached) => Ok(LoadedFilters::Cached(cached)),
+                Err((external, dirty_gen)) => {
+                    let (models, providers) = sql::select_filter_options(conn, MAX_FILTER_OPTIONS)?;
+                    let sources = sql::source_filter_options(conn, MAX_FILTER_OPTIONS)?;
+                    Ok(LoadedFilters::Raw {
+                        external,
+                        dirty_gen,
+                        models,
+                        providers,
+                        sources,
+                    })
                 }
+            }
+        });
+        match loaded {
+            Some(LoadedFilters::Cached(value)) => value,
+            Some(LoadedFilters::Raw {
+                external,
+                dirty_gen,
+                models,
+                providers,
+                sources,
+            }) => {
+                // 展示名解析可能触达插件身份映射与配置（内部也会读库），
+                // 必须在释放 Db 锁之后再执行，避免同线程重入数据库锁并缩短持锁时间。
+                let mut clients: Vec<Value> = sources
+                    .clients
+                    .into_iter()
+                    .filter(|(client, _)| !client.is_empty())
+                    .map(|(client, recorded)| {
+                        let fallback = if recorded.is_empty() {
+                            source_report::client_label(&client).to_string()
+                        } else {
+                            recorded
+                        };
+                        let label = crate::server::core::client::display_name(&client, &fallback);
+                        json!({ "value": client, "label": label })
+                    })
+                    .collect();
+                clients.push(json!({ "value": "", "label": "未记录客户端" }));
+                let configured_keys = sources
+                    .keys
+                    .iter()
+                    .any(|item| item.source == "key" && item.name.is_empty())
+                    .then(crate::server::core::api_keys::list);
+                let api_keys: Vec<Value> = sources
+                    .keys
+                    .into_iter()
+                    .map(|mut identity| {
+                        if identity.source == "key" && identity.name.is_empty() {
+                            if let Some(found) = configured_keys
+                                .as_deref()
+                                .and_then(|list| list.iter().find(|key| key.id == identity.id))
+                            {
+                                identity.name = found.name.clone();
+                            }
+                        }
+                        json!({
+                            "value": identity.filter_value(),
+                            "label": source_report::key_label(&identity),
+                        })
+                    })
+                    .collect();
                 let providers: Vec<Value> = providers
                     .into_iter()
                     .map(|id| json!({ "id": id, "label": provider_label(&id) }))
                     .collect();
-                Ok(json!({
+                let value = json!({
                     "models": models,
                     "providers": providers,
-                    "clients": sources["clients"],
-                    "apiKeys": sources["apiKeys"],
-                }))
-            })
-        });
-        loaded.unwrap_or_else(|| json!({ "models": [], "providers": [], "clients": [], "apiKeys": [] }))
+                    "clients": clients,
+                    "apiKeys": api_keys,
+                });
+                self.filters_cache.store(
+                    dirty_gen,
+                    external,
+                    database,
+                    requests,
+                    MAX_FILTER_OPTIONS,
+                    value.clone(),
+                );
+                value
+            }
+            None => json!({ "models": [], "providers": [], "clients": [], "apiKeys": [] }),
+        }
     }
 
     /// 存储概况（排障与报表页脚用）
@@ -654,6 +1172,7 @@ impl RequestStats {
         }).is_some();
         if ok {
             self.filters_cache.invalidate();
+            self.origin_daily_cache.invalidate();
             crate::server::core::panel_events::notify_requests();
         }
         // 显式裁剪（启动 / 改保留期）之后重置节拍：下一次记账从新的一批开始。
@@ -769,6 +1288,7 @@ impl RequestStats {
         match outcome {
             Some(changed) if !changed.is_empty() => {
                 self.filters_cache.invalidate();
+                self.origin_daily_cache.invalidate();
                 crate::server::core::panel_events::notify_requests();
                 logging::log(
                 "[Stats]",
@@ -839,6 +1359,9 @@ impl RequestStats {
         if only_if_unmarked && all_ok {
             let guard = self.guard();
             let _ = self.with_conn(&guard, mark_pricing_backfilled);
+        }
+        if any_updated {
+            self.origin_daily_cache.invalidate();
         }
         if any_updated || (only_if_unmarked && all_ok) {
             crate::server::core::panel_events::notify_requests();

@@ -9,6 +9,13 @@ export type PackProvider = {
   overriddenBy?: string | null
 }
 
+export type PackInstallSource =
+  | { kind: 'official' }
+  | { kind: 'community_wasm'; repository: string }
+  | { kind: 'custom_source'; source_id: string; source_name: string; catalog_url: string }
+  | { kind: 'github_repo'; repository: string }
+  | { kind: 'local' }
+
 export type PackSummary = {
   id: string
   name: string
@@ -26,6 +33,9 @@ export type PackSummary = {
   protocol: number
   homepage?: string | null
   icon?: string | null
+  source?: PackInstallSource
+  wasmOrigins?: string[]
+  wasmRequires?: string[]
   providers: PackProvider[]
   host?: HostState
   startup?: PluginLoadStatus | null
@@ -62,9 +72,99 @@ export type StorePlugin = {
   platforms: ReleasePlatform[]
   homepage?: string | null
   icon?: string | null
+  downloads?: number | null
+  stars?: number | null
+  repository?: string | null
+  origins?: string[]
+  requires?: string[]
+  verified?: boolean
+  sourceKind?: 'official' | 'community_wasm' | 'custom_source'
+  sourceId?: string | null
+  sourceName?: string | null
+  category?: 'agent' | 'web' | 'scheduled_task' | 'local_collector' | string
   providers?: Array<{ id: string; label?: string }>
   requireSigned?: boolean
 }
+
+export type CommunityWasmCatalogState = {
+  available: boolean
+  enabled: boolean
+  checked: boolean
+  checking: boolean
+  checkedAt?: number
+  lastAttemptAt?: number
+  retryAt?: number
+  error: boolean
+  reason?: string | null
+  plugins: StorePlugin[]
+}
+
+export type CustomPluginSourceState = {
+  id: string
+  name: string
+  url: string
+  enabled: boolean
+  createdAt: number
+  checked: boolean
+  checking: boolean
+  checkedAt?: number
+  error: boolean
+  reason?: string | null
+  plugins: StorePlugin[]
+}
+
+export type ThirdPartyAllowedRoot = {
+  base: string
+  env?: string
+  fallbackRel?: string
+  rel?: string
+  kind: string
+  label: string
+  wsl?: boolean
+  auxiliary?: boolean
+}
+
+export type ThirdPartyPrepareResult = {
+  token: string
+  source: PackInstallSource
+  sourceLabel: string
+  pack: {
+    kind?: 'provider' | 'local_collector' | 'scheduled_task'
+    id: string
+    collectorId?: string
+    name: string
+    version: string
+    description: string
+    signed: boolean
+    sha256: string
+    previousVersion?: string | null
+    providers: Array<{ id: string; label?: string }>
+    origins: string[]
+    requires: string[]
+    verified: boolean
+    addedOrigins: string[]
+    addedRequires: string[]
+    allowedRoots?: ThirdPartyAllowedRoot[]
+    allowedRootLabels?: string[]
+    addedRoots?: string[]
+    offlineOnly?: boolean
+    domains?: string[]
+    declaresNotify?: boolean
+    fieldsCount?: number
+    actionsCount?: number
+    statusFieldsCount?: number
+    addedDomains?: string[]
+    notifyAdded?: boolean
+    permissionsExpanded: boolean
+    repository?: string | null
+    homepage?: string | null
+  }
+}
+
+export type ThirdPartyConfirmResult =
+  | { kind?: 'provider'; operation: PluginOperation }
+  | { kind: 'local_collector'; collectorPack: Record<string, unknown> }
+  | { kind: 'task_script'; taskPlugin: Record<string, unknown> }
 
 export type ReleaseState = {
   available: boolean
@@ -99,6 +199,9 @@ export type PluginUpdate = {
   reason: string | null
   error: boolean
   catalogError?: boolean
+  sourceKind?: 'official' | 'community_wasm' | 'custom_source'
+  sourceId?: string | null
+  repository?: string | null
 }
 
 export type PluginOperation = {
@@ -116,6 +219,7 @@ export type PluginOperation = {
   requiredVersion?: string | null
   error?: string | null
   hostError?: string | null
+  switchTimeout?: { runningVersion: string | null } | null
   updatedAt: number
   result?: Pick<PluginMutation, 'pack' | 'installNotice' | 'hostError'> | null
 }
@@ -151,6 +255,15 @@ export type ScriptCatalogInfo = {
   repositoryUrl?: string | null
   stars?: number | null
   starsAt?: number
+  downloads?: number | null
+}
+
+export type ScriptIdentityRecord = {
+  name?: string | null
+  source?: string | null
+  selector?: string | null
+  repository?: string | null
+  aliases: Record<string, string>
 }
 
 export type ScriptPackage = ScriptCatalogInfo & {
@@ -168,6 +281,7 @@ export type ScriptPackage = ScriptCatalogInfo & {
   running: boolean
   startup?: PluginLoadStatus | null
   providers: PackProvider[]
+  providerAliases?: Record<string, string>
 }
 
 export type ScriptOperation = {
@@ -175,7 +289,14 @@ export type ScriptOperation = {
   startedAt?: number
   active: boolean
   action?: string
-  target?: { id?: string | null; name?: string | null; source?: string | null; version?: string | null }
+  target?: {
+    id?: string | null
+    name?: string | null
+    source?: string | null
+    version?: string | null
+    enabled?: boolean | null
+    provider?: string | null
+  }
   stage?: string
   message?: string
   received?: number
@@ -213,10 +334,35 @@ export type ScriptUpdatesState = {
   updates: ScriptUpdate[]
 }
 
+export type ScriptBunMode = 'managed' | 'system' | 'custom'
+export type ScriptBunEffectiveSource = 'env' | ScriptBunMode
+
+export type ScriptRuntimeState = {
+  version: string
+  detectedVersion?: string
+  minVersion?: string
+  managedVersion?: string
+  mode?: ScriptBunMode
+  customPath?: string
+  effectiveSource?: ScriptBunEffectiveSource
+  envVar?: string
+  envPath?: string
+  detectedSystemPath?: string
+  installed: boolean
+  managedInstalled?: boolean
+  managedPath?: string
+  path?: string
+  downloaded?: boolean
+  activePath?: string
+  activeRunning?: boolean
+  error?: string | null
+}
+
 export type ScriptPluginsState = {
-  runtime: { version: string; installed: boolean; path?: string; error?: string | null }
+  runtime: ScriptRuntimeState
   packages: ScriptPackage[]
   operation: ScriptOperation
+  identities?: Record<string, ScriptIdentityRecord>
   error?: string | null
   hostError?: string | null
   recommended?: ScriptRecommendation | null
@@ -237,7 +383,34 @@ export type ScriptPluginsState = {
   updates?: ScriptUpdatesState
 }
 
+export type ProviderStoreCounts = {
+  total: number
+  agent2apiTotal: number
+  agent2apiOfficial: number
+  agent2apiCommunity: number
+  magpieTotal: number
+  magpieOfficial: number
+  magpieRecommended: number
+  magpieCommunity: number
+  customTotal: number
+}
+
+export type PluginsStorePayload = {
+  scope?: 'store'
+  revision?: string
+  catalog?: ReleaseState
+  communityWasmCatalog?: CommunityWasmCatalogState
+  customSources?: CustomPluginSourceState[]
+  scripts?: {
+    recommended?: ScriptRecommendation | null
+    recommendations?: ScriptRecommendation[]
+    catalog?: ScriptPluginsState['catalog']
+  }
+}
+
 export type PluginsPayload = {
+  scope?: 'installed' | 'store' | 'badge'
+  revision?: string
   capacity?: import('./runtime-capacity').CapacitySnapshot
   supportsPackPreview?: boolean
   maxPackBytes?: number
@@ -253,7 +426,13 @@ export type PluginsPayload = {
   protocol: number
   pluginsDir: string
   catalog: ReleaseState
+  communityWasmCatalog?: CommunityWasmCatalogState
+  customSources?: CustomPluginSourceState[]
+  providerStoreCounts?: ProviderStoreCounts
+  unpublishedStoreCount?: number
   updates: PluginUpdate[]
+  taskUpdateCount?: number
+  collectorUpdateCount?: number
   operations: PluginOperation[]
 }
 
@@ -283,10 +462,48 @@ export type HiddenAccountsSummary = {
 
 export type PluginOperationNotice = {
   message: string
-  kind: 'ok' | 'err'
+  kind: 'ok' | 'err' | 'warn'
+}
+
+export function samePackOperation(initial: PluginOperation, current: PluginOperation): boolean {
+  return current.id === initial.id && (initial.operationId ? current.operationId === initial.operationId
+    : current.action === initial.action && current.version === initial.version && current.updatedAt >= initial.updatedAt)
+}
+
+// 旧网关的历史记录只有原文，不用普通的网络超时推断插件已安全保留。
+function switchTimedOut(operation: PluginOperation): boolean {
+  return Boolean(operation.switchTimeout) || operation.error === '插件仍有在途请求、登录或后台任务，等待切换超时；未替换原插件，请稍后重试'
+}
+
+export function pluginInstallFailure(operation: PluginOperation, t: PluginTranslate, historical = false): string {
+  if (switchTimedOut(operation)) {
+    const version = operation.switchTimeout?.runningVersion
+    if (!historical && version) return t('本次未替换插件，现有 v{version} 仍在运行。请在插件空闲时重试。', { version })
+    return t('等待插件空闲超时，本次未替换插件。')
+  }
+  const reason = operation.error || operation.hostError
+  return reason ? t(reason) : t('插件安装未完成')
 }
 
 type PluginTranslate = (key: string, params?: Record<string, string | number>) => string
+
+/** 格式化脚本插件 Bun 运行时徽标：区分托管下载、环境变量、系统本机与自定义路径。 */
+export function formatBunRuntimeBadge(runtime: ScriptRuntimeState, t: PluginTranslate): string {
+  const source = runtime.effectiveSource || 'managed'
+  const detected = runtime.detectedVersion?.trim()
+  if (source === 'env') {
+    return detected ? `Bun ${detected} · ${t('环境变量')}` : `Bun · ${t('环境变量')}`
+  }
+  if (source === 'system') {
+    if (!runtime.installed) return `Bun · ${t('系统未检测到')}`
+    return detected ? `Bun ${detected} · ${t('系统已安装')}` : `Bun · ${t('系统已安装')}`
+  }
+  if (source === 'custom') {
+    if (!runtime.installed) return `Bun · ${t('路径无效')}`
+    return detected ? `Bun ${detected} · ${t('自定义路径')}` : `Bun · ${t('自定义路径')}`
+  }
+  return `Bun ${runtime.version} · ${runtime.installed ? t('已下载') : t('按需下载')}`
+}
 
 /** 解析插件包的界面展示名（优先用本地化译文，无名时回落包 id）。 */
 export function pluginPackName(id: string, name: string | null | undefined, t: PluginTranslate): string {
@@ -296,14 +513,16 @@ export function pluginPackName(id: string, name: string | null | undefined, t: P
   return trimmed ? t(trimmed) : id
 }
 
-/** 从最近一次插件操作结果构造顶部提示文案；进行中或无提示时返回 null。 */
+/** 为本次主动安装的结果构造提示；持久化记录只在版本详情里展示。 */
 export function pluginOperationNotice(
   payload: Pick<PluginsPayload, 'packs' | 'catalog'>,
   operation: PluginOperation,
   t: PluginTranslate,
 ): PluginOperationNotice | null {
-  if (operation.error) return { message: operation.error, kind: 'err' }
-  if (operation.hostError) return { message: operation.hostError, kind: 'err' }
+  if (operation.active) return null
+  if (operation.error || operation.hostError || operation.stage === 'failed') {
+    return { message: pluginInstallFailure(operation, t), kind: switchTimedOut(operation) ? 'warn' : 'err' }
+  }
   if (operation.result?.installNotice) return { message: t(operation.result.installNotice), kind: 'ok' }
   if (!operation.done) return null
   const storeName = payload.catalog?.plugins?.find(item => item.id === operation.id)?.name

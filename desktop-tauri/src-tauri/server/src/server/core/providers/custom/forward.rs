@@ -1,14 +1,23 @@
 //! 自定义上游的发送入口。相同协议交给原生分支，其他请求使用 Chat 转换链。
 //! 账号选路、重试与冷却由 provider_loop 持有；发送分支持有流式连接直至结束。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
 use crate::server::core::protocol::native::WireProtocol;
 
+mod decisions;
+mod embeddings;
+mod images;
 mod native;
 mod errors;
+mod rerank;
 mod translate;
+pub(crate) use decisions::forward as forward_decisions;
+pub(crate) use embeddings::forward as forward_embeddings;
+pub(crate) use images::forward as forward_images;
+pub(crate) use rerank::forward as forward_rerank;
 use translate::ProtocolTranslateStream;
 
 use serde_json::Value;
@@ -16,7 +25,7 @@ use serde_json::Value;
 use crate::server::core::account_store::AccountStore;
 use crate::server::core::custom_providers;
 use crate::server::core::model_rules;
-use crate::server::core::protocol::{anthropic_outbound, responses_outbound};
+use crate::server::core::protocol::{anthropic_outbound, gemini, responses_outbound};
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::core::providers::custom::emulation;
 use crate::server::core::upstream::connections::ConnectionGuard;
@@ -50,7 +59,9 @@ pub(crate) async fn forward(
     native_protocol: Option<WireProtocol>,
     client_headers: &HeaderMap,
     route_model: Option<&str>,
+    inherit_default_reasoning: bool,
     proxy: Option<ResolvedProxy>,
+    system_proxy_when_unset: bool,
     stream: bool,
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
@@ -60,7 +71,11 @@ pub(crate) async fn forward(
     let provider = custom_providers::get(provider_id).ok_or_else(|| {
         GatewayError::with_status(503, format!("自定义提供商不存在: {}", provider_id.trim()))
     })?;
-    let requested_model = route_model.or_else(|| body.get("model").and_then(Value::as_str));
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .or(route_model);
     let protocol_owned = custom_providers::effective_protocol_of_provider(&provider, requested_model);
     let protocol = protocol_owned.as_str();
     // ── 协议分派（见模块头）────────────────────────────────────
@@ -70,6 +85,31 @@ pub(crate) async fn forward(
         custom_providers::PROTOCOL_CHAT_COMPLETIONS => None,
         custom_providers::PROTOCOL_RESPONSES => Some(OutboundKind::Responses),
         custom_providers::PROTOCOL_ANTHROPIC => Some(OutboundKind::Anthropic),
+        custom_providers::PROTOCOL_GEMINI => Some(OutboundKind::Gemini),
+        custom_providers::PROTOCOL_IMAGES => {
+            return Err(GatewayError::bad_request(
+                "该模型使用图片生成协议，请通过 POST /v1/images/generations 或 POST /v1/images/edits 调用",
+            )
+            .with_code("image_generation_required"));
+        }
+        custom_providers::PROTOCOL_EMBEDDINGS => {
+            return Err(GatewayError::bad_request(
+                "该模型使用嵌入协议，请通过 POST /v1/embeddings 调用",
+            )
+            .with_code("embedding_endpoint_required"));
+        }
+        custom_providers::PROTOCOL_RERANK => {
+            return Err(GatewayError::bad_request(
+                "该模型使用重排协议，请通过 POST /v1/rerank 调用",
+            )
+            .with_code("rerank_endpoint_required"));
+        }
+        custom_providers::PROTOCOL_DECISIONS | custom_providers::PROTOCOL_SYSTEMONE => {
+            return Err(GatewayError::bad_request(
+                "该模型使用决策协议，请通过 POST /v1/decisions 或 POST /v1/systemone 调用",
+            )
+            .with_code("decision_endpoint_required"));
+        }
         other => {
             return Err(GatewayError::with_status(
                 400,
@@ -80,6 +120,7 @@ pub(crate) async fn forward(
             ));
         }
     };
+    telemetry.note_upstream_protocol(protocol);
     if account_id.trim().is_empty() {
         return Err(GatewayError::with_status(
             503,
@@ -120,18 +161,21 @@ pub(crate) async fn forward(
     // 最终地址之后**再过一次读侧迁移（提供商层已在 `custom_providers::item_of`
     // 过了一遍，账号覆盖项只在这里能碰到）。
     let base_url = custom_providers::migrate_base_url(&base_url, quirks.emulate_opencode);
+    let compatible_body = strip_assistant_reasoning(body, &provider, protocol);
+    let body = compatible_body.as_ref();
     let user_agent = crate::server::core::user_agent::override_value(provider_id, &credential.user_agent);
     if let Some(native_protocol) = native_protocol {
         if WireProtocol::from_provider(protocol) != Some(native_protocol) {
             return Err(GatewayError::with_status(409, "提供商协议在转发前发生变化，请重试；未发送错误协议的请求"));
         }
-        return native::forward(
+        return Box::pin(native::forward(
             native_protocol, provider_id, account_id, &credential.api_key, user_agent,
-            &base_url, &quirks, body, route_model, client_headers, proxy, stream, telemetry, slot, connections,
-        ).await;
+            &base_url, &quirks, body, route_model, inherit_default_reasoning, client_headers, proxy, system_proxy_when_unset, stream, telemetry, slot, connections,
+        ))
+        .await;
     }
     if let Some(kind) = kind {
-        return forward_translated(
+        return Box::pin(forward_translated(
             kind,
             provider_id,
             account_id,
@@ -141,12 +185,14 @@ pub(crate) async fn forward(
             &quirks,
             body,
             route_model,
+            inherit_default_reasoning,
             proxy,
+            system_proxy_when_unset,
             stream,
             telemetry,
             slot,
             connections,
-        )
+        ))
         .await;
     }
     // chat 透传出口：入口翻译（Anthropic / Responses）暂存的内部字段（`_wb_*`，
@@ -189,12 +235,13 @@ pub(crate) async fn forward(
         .unwrap_or("")
         .trim()
         .to_string();
-    let (mut outbound, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model);
+    let (mut outbound, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model, inherit_default_reasoning);
     // 客户端形态伪装（OpenCode 免费档）：补桩工具。未开启时不碰请求体。
     // 放在 `rewrite_body` 之后、序列化之前 —— 会话种子取自**改写后**的体，
     // 与最终发出去的字节同源（模型名换了不影响 messages，两种取法等价，
     // 但同源更不容易在将来改坏）
     quirks.apply_emulation_to_body(&mut outbound, &base_url);
+    quirks.apply_extra_body(&mut outbound);
     telemetry.note_upstream_reasoning(
         model_rules::read_client_level(&outbound).filter(|level| !model_rules::reasoning_is_off(level)),
     );
@@ -229,21 +276,22 @@ pub(crate) async fn forward(
         &format!(
             "POST {url} model={} stream={stream} account={account_id} 出口={}{}",
             if outbound_model.is_empty() { "(默认)" } else { outbound_model },
-            describe_proxy(proxy.as_ref()),
+            describe_proxy(proxy.as_ref(), system_proxy_when_unset),
             if quirks.emulate_opencode { " 伪装=opencode" } else { "" },
         ),
     );
+    let system_proxy = proxy.is_none() && system_proxy_when_unset;
     let transport = TransportRequest {
         url,
         headers,
         payload,
         proxy,
-        // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
-        system_proxy_when_unset: false,
+        system_proxy_when_unset: system_proxy,
     };
     let response = send_chat_request(&transport)
         .await
         .map_err(|error| error.to_gateway_error())?;
+    telemetry.note_upstream_request_id(response.headers());
 
     // ── 响应：2xx 打包 outcome；非 2xx 分类（见模块头）────────────────
     let status = response.status().as_u16();
@@ -280,13 +328,15 @@ pub(crate) async fn forward(
     }
 }
 
-/// 出站翻译协议（[`forward_translated`] 两个分支的差异点收敛在这个枚举上）
+/// 出站翻译协议（[`forward_translated`] 各分支的差异点收敛在这个枚举上）
 #[derive(Clone, Copy)]
 enum OutboundKind {
     /// OpenAI Responses（`POST {base}/responses`）
     Responses,
     /// Anthropic Messages（`POST {base}/v1/messages`）
     Anthropic,
+    /// Google Gemini（`POST {versioned_base}/models/{model}:streamGenerateContent?alt=sse`）
+    Gemini,
 }
 
 impl OutboundKind {
@@ -295,6 +345,7 @@ impl OutboundKind {
         match self {
             Self::Responses => "responses",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -306,22 +357,26 @@ impl OutboundKind {
 /// GLM / MiniMax 的 `?beta=true` 与 `Anthropic-Beta`、OpenRouter 的来源头、
 /// MiniMax 的工具 type 补齐），手写的家没有这几个键 —— 提取时缺省即「无特判」，
 /// 旧记录不用迁移。
-struct ProviderQuirks {
+pub(super) struct ProviderQuirks {
     /// 原样追加到出站 URL 末尾的查询串（如 `?beta=true`）
-    url_suffix: String,
+    pub(super) url_suffix: String,
     /// 合并到默认头上的静态额外头（同名覆盖默认头）
-    headers: Vec<(String, String)>,
+    pub(super) headers: Vec<(String, String)>,
+    /// 合并到出站 JSON 请求体顶层的自定义字段（见 `custom_providers::validate_extra_body`）
+    pub(super) extra_body: serde_json::Map<String, Value>,
+    /// `true` = 强制覆盖同名字段（`override`）；`false` = 仅在缺失或为 null 时补充（`default`）
+    pub(super) extra_body_override: bool,
     /// 发 anthropic 上游时给每个工具补 `type: "custom"`（MiniMax 拒绝无 type 工具）
-    tool_type_custom: bool,
+    pub(super) tool_type_custom: bool,
     /// 是否按 **OpenCode 官方 CLI 的形状**补齐出站请求（`clientEmulation`，
     /// 见 [`emulation`]）：无 key 用匿名凭证 `public`、补官方会话头、请求体补
     /// 两个桩工具 —— OpenCode Zen 的免费档只有这个形状才放行。**会改写请求体**，
     /// 所以只在记录显式声明时生效。
-    emulate_opencode: bool,
+    pub(super) emulate_opencode: bool,
 }
 
 impl ProviderQuirks {
-    fn from_provider(provider: &Value) -> Self {
+    pub(super) fn from_provider(provider: &Value) -> Self {
         // 盘上数据已经过读侧归一（custom_providers::item_of），这里只做防
         // 御性提取：类型不对的值按缺省跳过，绝不让特判把转发拖成 panic
         let headers = provider
@@ -336,6 +391,27 @@ impl ProviderQuirks {
                     .collect()
             })
             .unwrap_or_default();
+        let extra_body = provider
+            .get("extraBody")
+            .and_then(Value::as_object)
+            .map(|object| {
+                object
+                    .iter()
+                    .filter(|(key, _)| {
+                        let key = key.trim();
+                        !key.is_empty() && !custom_providers::is_protected_extra_body_key(key)
+                    })
+                    .map(|(key, value)| (key.trim().to_string(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let extra_body_override = provider
+            .get("extraBodyMode")
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                text.trim()
+                    .eq_ignore_ascii_case(custom_providers::EXTRA_BODY_MODE_OVERRIDE)
+            });
         Self {
             url_suffix: provider
                 .get("urlSuffix")
@@ -343,6 +419,8 @@ impl ProviderQuirks {
                 .unwrap_or("")
                 .to_string(),
             headers,
+            extra_body,
+            extra_body_override,
             tool_type_custom: provider
                 .get("anthropicToolType")
                 .and_then(Value::as_str)
@@ -358,10 +436,62 @@ impl ProviderQuirks {
         }
     }
 
+    /// 把自定义请求体顶层字段注入出站 JSON 对象。
+    ///
+    /// - `default` 模式：仅当请求体不存在该键或对应值为 `null` 时写入（保留客户端显式传入值）；
+    /// - `override` 模式：强制覆写同名顶层键；
+    /// - 受保护字段（`model`、`stream`、`_wb_*`）纵深防御跳过，不破坏路由与流式引擎。
+    pub(super) fn apply_extra_body(&self, body: &mut Value) {
+        if self.extra_body.is_empty() {
+            return;
+        }
+        let Some(object) = body.as_object_mut() else {
+            return;
+        };
+        for (key, value) in &self.extra_body {
+            if custom_providers::is_protected_extra_body_key(key) {
+                continue;
+            }
+            if self.extra_body_override
+                || !object.contains_key(key)
+                || object.get(key).is_some_and(Value::is_null)
+            {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
+    /// 将标量型 `extraBody` 字段注入 multipart/form-data 表单字段表（用于 `/images/edits`）。
+    /// 跳过文件字段 `images`、`image`、`image[]`、受保护字段以及非标量值。
+    pub(super) fn apply_extra_body_to_multipart_fields(
+        &self,
+        fields: &mut serde_json::Map<String, Value>,
+    ) {
+        if self.extra_body.is_empty() {
+            return;
+        }
+        for (key, value) in &self.extra_body {
+            if custom_providers::is_protected_extra_body_key(key)
+                || matches!(key.as_str(), "images" | "image" | "image[]")
+            {
+                continue;
+            }
+            if !(value.is_string() || value.is_number() || value.is_boolean()) {
+                continue;
+            }
+            if self.extra_body_override
+                || !fields.contains_key(key)
+                || fields.get(key).is_some_and(Value::is_null)
+            {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
     /// 把特判头按名合并进默认头：同名（ASCII 不区分大小写）的默认头被覆盖，
     /// 其余追加在后面。覆盖默认凭证头（Authorization / x-api-key）意味着换一种
     /// 鉴权方式 —— 那是记录持有者的选择，这里只负责如实执行。
-    fn apply_to(&self, headers: &mut Vec<(String, String)>) {
+    pub(super) fn apply_to(&self, headers: &mut Vec<(String, String)>) {
         for (key, value) in &self.headers {
             match headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
                 Some(slot) => slot.1 = value.clone(),
@@ -417,7 +547,7 @@ impl ProviderQuirks {
 
 /// 已经过提供商策略过滤的账号 User-Agent，在配套头拼好后覆盖同名头。
 /// 值在落库时完成校验；空串保留默认身份，不产生重复请求头。
-fn apply_user_agent_override(headers: &mut Vec<(String, String)>, user_agent: &str) {
+pub(super) fn apply_user_agent_override(headers: &mut Vec<(String, String)>, user_agent: &str) {
     crate::server::core::user_agent::apply(headers, user_agent);
 }
 
@@ -438,7 +568,9 @@ async fn forward_translated(
     quirks: &ProviderQuirks,
     body: &Value,
     route_model: Option<&str>,
+    inherit_default_reasoning: bool,
     proxy: Option<ResolvedProxy>,
+    system_proxy_when_unset: bool,
     stream: bool,
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
@@ -454,7 +586,7 @@ async fn forward_translated(
         .unwrap_or("")
         .trim()
         .to_string();
-    let (mut outbound_chat, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model);
+    let (mut outbound_chat, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model, inherit_default_reasoning);
     // 客户端形态伪装：与 chat 分支同一时机（改写后、翻译前）—— 桩工具要由
     // 转换器一起翻成上游协议的形态（anthropic 的 tools 数组）；Go 面不改请求体
     quirks.apply_emulation_to_body(&mut outbound_chat, base_url);
@@ -472,7 +604,13 @@ async fn forward_translated(
     let api_key = api_key.trim();
     let has_key = !api_key.is_empty();
 
-    let (url, headers, payload) = match kind {
+    let session_key = if matches!(kind, OutboundKind::Gemini) {
+        gemini::session_key_from_chat(&outbound_chat)
+    } else {
+        String::new()
+    };
+
+    let (url, headers, mut payload) = match kind {
         OutboundKind::Responses => {
             let url = format!(
                 "{}/responses{}",
@@ -550,10 +688,30 @@ async fn forward_translated(
                 crate::server::core::user_agent::override_value(provider_id, user_agent));
             (url, headers, payload)
         }
+        OutboundKind::Gemini => {
+            let url = gemini::endpoint_url(base_url, &wire_model, true, &quirks.url_suffix);
+            let payload = gemini::gemini_request_from_chat(
+                &outbound_chat,
+                &wire_model,
+                &session_key,
+            )
+            .map_err(|message| GatewayError::with_status(400, message))?;
+            let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+            if has_key {
+                headers.push(("x-goog-api-key".to_string(), api_key.to_string()));
+            }
+            quirks.apply_emulation_headers(&mut headers, api_key, &outbound_chat, base_url);
+            quirks.apply_to(&mut headers);
+            apply_user_agent_override(&mut headers,
+                crate::server::core::user_agent::override_value(provider_id, user_agent));
+            (url, headers, payload)
+        }
     };
+    quirks.apply_extra_body(&mut payload);
     let level = match kind {
         OutboundKind::Anthropic => crate::server::core::protocol::anthropic_thinking::effort(&payload),
         OutboundKind::Responses => payload.pointer("/reasoning/effort").and_then(Value::as_str).map(str::to_string),
+        OutboundKind::Gemini => gemini::read_thinking_effort(&payload),
     };
     telemetry.note_upstream_reasoning(level);
     if let Some(capture) = telemetry.capture() {
@@ -568,20 +726,21 @@ async fn forward_translated(
             "POST {url} protocol={} model={} stream={stream} account={account_id} 出口={}",
             kind.label(),
             if wire_model.is_empty() { "(默认)" } else { &wire_model },
-            describe_proxy(proxy.as_ref()),
+            describe_proxy(proxy.as_ref(), system_proxy_when_unset),
         ),
     );
+    let system_proxy = proxy.is_none() && system_proxy_when_unset;
     let transport = TransportRequest {
         url,
         headers,
         payload,
         proxy,
-        // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
-        system_proxy_when_unset: false,
+        system_proxy_when_unset: system_proxy,
     };
     let response = send_chat_request(&transport)
         .await
         .map_err(|error| error.to_gateway_error())?;
+    telemetry.note_upstream_request_id(response.headers());
 
     // ── 响应：2xx 打包 outcome；非 2xx 分类（与 chat 分支同一套）──────
     // 两种协议的错误体形状不同（responses 是 {error:{message}}、anthropic
@@ -597,8 +756,13 @@ async fn forward_translated(
     // 上游字节流先过协议翻译（→ 标准 chat SSE），再交给既有消费层：
     // 流式进 ForwardStream（reasoning 合并 / usage 提取 / model 回写），
     // 非流式进聚合器 —— 槽位与连接计数的移交时序与 chat 分支逐字同构
-    let translated =
-        Box::pin(ProtocolTranslateStream::new(kind, &wire_model, response, telemetry));
+    let translated = Box::pin(ProtocolTranslateStream::new(
+        kind,
+        &wire_model,
+        &session_key,
+        response,
+        telemetry,
+    ));
     if stream {
         Ok(ForwardOutcome::Stream {
             status,
@@ -621,6 +785,25 @@ async fn forward_translated(
     }
 }
 
+fn strip_assistant_reasoning<'a>(body: &'a Value, provider: &Value, protocol: &str) -> Cow<'a, Value> {
+    if protocol != custom_providers::PROTOCOL_CHAT_COMPLETIONS
+        || provider.get("stripAssistantReasoning").and_then(Value::as_bool) != Some(true)
+        || !body.get("messages").and_then(Value::as_array).is_some_and(|messages| messages.iter().any(|message|
+            message["role"] == "assistant" && (message.get("reasoning_content").is_some() || message.get("reasoning").is_some()))) {
+        return Cow::Borrowed(body);
+    }
+    let mut outbound = body.clone();
+    if let Some(messages) = outbound.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages.iter_mut().filter(|message| message["role"] == "assistant") {
+            if let Some(message) = message.as_object_mut() {
+                message.remove("reasoning_content");
+                message.remove("reasoning");
+            }
+        }
+    }
+    Cow::Owned(outbound)
+}
+
 /// 请求体改写：返回（要发出去的体, SSE/聚合回写参数）。
 ///
 /// ── 两道改写的细节（与内置家的对应关系）────────────────────────
@@ -634,20 +817,42 @@ async fn forward_translated(
 ///
 /// `rewrite` 是 SSE/聚合的 model 回写参数：请求带了 model 才给 ——
 /// 客户端没点名模型时（上游用自家默认）没有「回写成什么」的答案。
-fn rewrite_for_route(body: &Value, provider_id: &str, requested: &str, route_model: Option<&str>) -> (Value, Option<ModelRewrite>) {
+fn rewrite_for_route(
+    body: &Value,
+    provider_id: &str,
+    requested: &str,
+    route_model: Option<&str>,
+    inherit_default_reasoning: bool,
+) -> (Value, Option<ModelRewrite>) {
     if let Some(client_model) = route_model {
-        // 组内模型已由请求快照选定，不再经同名映射改写。
-        return (body.clone(), Some(ModelRewrite { requested: client_model.to_string() }));
+        // 组内模型已由请求快照选定，不再经同名映射改写；
+        // 但走路由分组时仍应继承该默认模型在模型管理中绑定的思考等级（视觉兼容直派则保留其显式指定档位）。
+        if !inherit_default_reasoning || requested.is_empty() {
+            return (body.clone(), Some(ModelRewrite { requested: client_model.to_string() }));
+        }
+        let (wire_model, reasoning) = custom_providers::direct_wire_model_for(provider_id, requested);
+        return apply_rewrite(body, provider_id, requested, wire_model, reasoning, client_model);
     }
     rewrite_body(body, provider_id, requested)
 }
 
 fn rewrite_body(body: &Value, provider_id: &str, requested: &str) -> (Value, Option<ModelRewrite>) {
-    let mut outbound = body.clone();
     if requested.is_empty() {
-        return (outbound, None);
+        return (body.clone(), None);
     }
     let (wire_model, reasoning) = custom_providers::wire_model_for(provider_id, requested);
+    apply_rewrite(body, provider_id, requested, wire_model, reasoning, requested)
+}
+
+fn apply_rewrite(
+    body: &Value,
+    provider_id: &str,
+    requested: &str,
+    wire_model: String,
+    reasoning: Option<String>,
+    client_model: &str,
+) -> (Value, Option<ModelRewrite>) {
+    let mut outbound = body.clone();
     let current = outbound
         .get("model")
         .and_then(Value::as_str)
@@ -698,7 +903,7 @@ fn rewrite_body(body: &Value, provider_id: &str, requested: &str) -> (Value, Opt
     (
         outbound,
         Some(ModelRewrite {
-            requested: requested.to_string(),
+            requested: client_model.to_string(),
         }),
     )
 }
@@ -785,10 +990,11 @@ fn reset_text_at(reset_at: i64) -> String {
 
 /// 出口的可读描述（与 `upstream::describe_proxy` 同口径；那一个是
 /// `pub(super)`，为了一行 verbose 日志不值得放宽 —— 留一份两行实现）。
-fn describe_proxy(proxy: Option<&ResolvedProxy>) -> String {
+pub(super) fn describe_proxy(proxy: Option<&ResolvedProxy>, system_proxy: bool) -> String {
     match proxy {
         Some(proxy) if !proxy.label.is_empty() => proxy.label.clone(),
         Some(proxy) => proxy.host.clone(),
+        None if system_proxy => "系统代理".to_string(),
         None => "直连".to_string(),
     }
 }
@@ -825,4 +1031,117 @@ pub fn cooldown_model(provider_id: &str, requested: &str) -> String {
         return String::new();
     }
     custom_providers::wire_model_for(provider_id, requested).0
+}
+
+#[cfg(test)]
+mod reasoning_compat_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reasoning_compat_strips_only_assistant_history_fields() {
+        let body = json!({"model":"example","reasoning_effort":"high","metadata":{"session":"keep"},"messages":[
+            {"role":"user","content":"question","reasoning":"keep"},
+            {"role":"assistant","content":null,"reasoning_content":"private thought","reasoning":{"content":"thought"},
+                "tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call-1","content":"result","reasoning":"keep"}
+        ]});
+        let result = strip_assistant_reasoning(&body, &json!({"stripAssistantReasoning":true}), "chat_completions");
+        let mut expected = body.clone();
+        expected["messages"][1].as_object_mut().unwrap().remove("reasoning_content");
+        expected["messages"][1].as_object_mut().unwrap().remove("reasoning");
+        assert_eq!(result.as_ref(), &expected);
+        assert!(body["messages"][1].get("reasoning_content").is_some());
+    }
+
+    #[test]
+    fn reasoning_compat_is_explicit_and_chat_only() {
+        let body = json!({"messages":[{"role":"assistant","reasoning_content":"keep"}]});
+        for provider in [json!({}), json!({"stripAssistantReasoning":false}), json!({"stripAssistantReasoning":"true"})] {
+            assert!(matches!(strip_assistant_reasoning(&body, &provider, "chat_completions"), Cow::Borrowed(_)));
+        }
+        let provider = json!({"stripAssistantReasoning":true});
+        for protocol in ["responses","anthropic"] {
+            assert!(matches!(strip_assistant_reasoning(&body, &provider, protocol), Cow::Borrowed(_)));
+        }
+        for body in [Value::Null, json!({}), json!({"messages":[{"role":"assistant","content":"answer"}]})] {
+            assert!(matches!(strip_assistant_reasoning(&body, &provider, "chat_completions"), Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn extra_body_default_mode_fills_missing_or_null_and_preserves_client_values() {
+        let quirks = ProviderQuirks::from_provider(&json!({
+            "extraBody": {
+                "safety_identifier": "usr_9f81c2a0",
+                "service_tier": "priority",
+                "provider": { "order": ["Together"] },
+                "model": "blocked-model",
+                "stream": false
+            },
+            "extraBodyMode": "default"
+        }));
+        let mut outbound = json!({
+            "model": "kado",
+            "stream": true,
+            "service_tier": "auto",
+            "safety_identifier": null,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        quirks.apply_extra_body(&mut outbound);
+        assert_eq!(outbound["model"], json!("kado"));
+        assert_eq!(outbound["stream"], json!(true));
+        assert_eq!(outbound["safety_identifier"], json!("usr_9f81c2a0"));
+        assert_eq!(outbound["service_tier"], json!("auto"));
+        assert_eq!(outbound["provider"], json!({ "order": ["Together"] }));
+    }
+
+    #[test]
+    fn extra_body_override_mode_overwrites_client_values_but_protects_core_keys() {
+        let quirks = ProviderQuirks::from_provider(&json!({
+            "extraBody": {
+                "safety_identifier": "usr_forced",
+                "service_tier": "priority",
+                "model": "blocked-model",
+                "stream": false,
+                "_wb_secret": "nope"
+            },
+            "extraBodyMode": "override"
+        }));
+        let mut outbound = json!({
+            "model": "kado",
+            "stream": true,
+            "safety_identifier": "usr_client",
+            "service_tier": "auto"
+        });
+        quirks.apply_extra_body(&mut outbound);
+        assert_eq!(outbound["model"], json!("kado"));
+        assert_eq!(outbound["stream"], json!(true));
+        assert_eq!(outbound["safety_identifier"], json!("usr_forced"));
+        assert_eq!(outbound["service_tier"], json!("priority"));
+        assert!(outbound.get("_wb_secret").is_none());
+    }
+
+    #[test]
+    fn extra_body_multipart_injects_only_scalars_and_protects_image_fields() {
+        let quirks = ProviderQuirks::from_provider(&json!({
+            "extraBody": {
+                "safety_identifier": "usr_img",
+                "seed": 42,
+                "nested": { "skip": true },
+                "image": "bad",
+                "model": "bad"
+            },
+            "extraBodyMode": "default"
+        }));
+        let mut fields = serde_json::Map::new();
+        fields.insert("model".to_string(), json!("gpt-image-1"));
+        fields.insert("prompt".to_string(), json!("cat"));
+        quirks.apply_extra_body_to_multipart_fields(&mut fields);
+        assert_eq!(fields.get("model"), Some(&json!("gpt-image-1")));
+        assert_eq!(fields.get("safety_identifier"), Some(&json!("usr_img")));
+        assert_eq!(fields.get("seed"), Some(&json!(42)));
+        assert!(!fields.contains_key("nested"));
+        assert!(!fields.contains_key("image"));
+    }
 }

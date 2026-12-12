@@ -110,11 +110,18 @@ export function serviceUpdateTask(info: UpdateInfo | null | undefined): ServiceU
   return info?.serviceTask ?? info?.systemdTask ?? null
 }
 
+export function isRemoteDesktopTarget(info: UpdateInfo | null | undefined): boolean {
+  return Boolean(window.wbServerConnection) && info?.updateCapability?.mode === 'desktop'
+}
+
 export function isManualUpdate(info: UpdateInfo | null | undefined): boolean {
-  return info?.updateCapability?.installSupported === false
+  return isRemoteDesktopTarget(info) || info?.updateCapability?.installSupported === false
 }
 
 export function manualUpdateReason(info: UpdateInfo | null | undefined): string {
+  if (isRemoteDesktopTarget(info)) {
+    return t('远端运行的是桌面端，请前往该主机上的客户端完成更新。')
+  }
   if (!info?.updateCapability) return ''
   const reason = updateUnavailableReason(info.updateCapability, t)
   return info.updateCapability.deployment === 'docker'
@@ -171,6 +178,25 @@ export type UpdateProxyChoice = {
   config?: { source?: string; listenerUid?: string; proxyId?: string } | null
 } | null
 
+export type InstallPreflight = {
+  activeRequests: number
+  activeConnections: number
+  activePlugins: number
+  totalActive: number
+  closing: boolean
+  downloadDir: string
+}
+
+export type InstallProgressEvent = {
+  phase: 'stopping' | 'draining' | 'flushing' | 'launching' | 'failed'
+  elapsedSec: number
+  activeRequests: number
+  activeConnections: number
+  activePlugins: number
+  blockers: string[]
+  detail?: string | null
+}
+
 /** 「软件更新」这一族用到的壳侧接口（见 bridge.rs 的「软件更新」一节） */
 export type UpdateBridge = {
   /** 壳命令：当前版本号只有壳知道，由壳带上去交给后端比较 */
@@ -206,13 +232,21 @@ export type UpdateBridge = {
   ) => Promise<{ id?: string; enabled?: boolean; interval?: number; saved?: boolean } | null | undefined>
   /** 「网络代理」页的池条目（出网代理下拉的选项只来自它，与账号页同一条链） */
   getProxyPool(): Promise<{ items?: PoolItem[] } | null | undefined>
+  /** 远端模式下当前电脑的本机代理池（桌面客户端更新出网代理读取它） */
+  getClientProxyPool?(): Promise<{ items?: PoolItem[] } | null | undefined>
   downloadUpdate(payload: { url: string; name?: string }): Promise<DownloadTask | null | undefined>
   updateProgress(): Promise<DownloadTask | null | undefined>
   cancelUpdate(): Promise<{ canceled?: boolean } | null | undefined>
   runInstaller(
     path: string,
     restart: boolean,
+    force?: boolean,
   ): Promise<{ launched?: boolean; path?: string; restart?: boolean } | null | undefined>
+  getInstallPreflight?(): Promise<InstallPreflight | null | undefined>
+  openUpdateDownloadDir?(path?: string | null): Promise<{ opened?: boolean; path?: string } | null | undefined>
+  onInstallProgress?(
+    callback: (event: InstallProgressEvent) => void,
+  ): Promise<(() => void) | void> | (() => void) | void
   /* ── 容器内更新（Linux headless / Docker）：这两条只有网页桥实现 ──
    * 桌面壳没有它们（桌面的安装是 runInstaller 跑安装包），所以调用点都用
    * 可选调用 + selfUpdate 判定兜住。 */
@@ -229,6 +263,24 @@ export type UpdateBridge = {
   restartService?(): Promise<{ restarting?: boolean } | null | undefined>
   /** 打开外链的唯一出口（只放行 http(s)，见 commands.rs） */
   openReleasePage(url: string): Promise<{ url?: string } | null | undefined>
+  /* ── 桌面客户端独立更新（远端模式下由桌面壳直接执行，不经过远端服务器）── */
+  getClientUpdateStatus?(): Promise<UpdateInfo | null | undefined>
+  checkClientUpdate?(): Promise<UpdateInfo | null | undefined>
+  getClientUpdateChannels?(): Promise<UpdateChannels | null | undefined>
+  setClientUpdateChannels?(payload: Partial<Pick<UpdateChannels, 'stable' | 'beta'>>): Promise<UpdateChannels | null | undefined>
+  getClientUpdateSchedule?(): Promise<{ enabled?: boolean; interval?: number } | null | undefined>
+  setClientUpdateSchedule?(payload: { enabled?: boolean; interval?: number }): Promise<{ enabled?: boolean; interval?: number; saved?: boolean } | null | undefined>
+  getClientUpdateProxy?(): Promise<{ proxy?: UpdateProxyChoice } | null | undefined>
+  setClientUpdateProxy?(payload: { proxy: unknown }): Promise<{ proxy?: UpdateProxyChoice; saved?: boolean } | null | undefined>
+  onClientUpdateStatus?(callback: (info: UpdateInfo | null | undefined) => void): (() => void) | void
+  downloadClientUpdate?(payload: { url: string; name?: string }): Promise<DownloadTask | null | undefined>
+  clientUpdateProgress?(): Promise<DownloadTask | null | undefined>
+  cancelClientUpdate?(): Promise<{ canceled?: boolean } | null | undefined>
+  runClientInstaller?(
+    path: string,
+    restart: boolean,
+    force?: boolean,
+  ): Promise<{ launched?: boolean; path?: string; restart?: boolean } | null | undefined>
 }
 
 /**
@@ -246,6 +298,8 @@ export type SharedWindow = {
     toast?: (message: string, kind?: 'err' | 'ok') => void
     /** 把「有新版本」翻译成「设置」导航项上的「新」提示（app.js 的出口） */
     updateUpdateBadge?: (info: unknown) => void
+    /** 远端模式下桌面客户端独立检查结果的导航徽标出口 */
+    updateClientUpdateBadge?: (info: unknown) => void
     /** 切页：弹窗「去更新」要跳到设置页（与旧 app.js 的实现同一条路） */
     showPage?: (name: string, options?: { persist?: boolean }) => void
     /** 当前页标识：人已经在设置页时不弹窗（照抄旧 app.js 的判定） */
@@ -318,6 +372,14 @@ export const COMMUNITY_LINKS = [
   { id: 'telegram', url: 'https://t.me/+9gM8YPvgRL02NGRl' },
 ] as const
 
+/** Agent2API 官方网站与手机端各平台下载页（与官网 /downloads 路由参数一致） */
+export const OFFICIAL_WEBSITE_URL = 'https://agent2api.dev'
+
+export const MOBILE_DOWNLOAD_URLS = {
+  android: `${OFFICIAL_WEBSITE_URL}/downloads?platform=android`,
+  ios: `${OFFICIAL_WEBSITE_URL}/downloads?platform=ios`,
+} as const
+
 /** 更新日志正文：渲染交给 wbMarkdown（不重写它），只做缺失兜底 */
 export function markdownHtml(notes: string): string {
   return shared().wbMarkdown?.render?.(notes) || ''
@@ -363,6 +425,7 @@ export async function forwardUpdateResult(): Promise<void> {
 
 /* ─── 出网代理（「更新设置」弹窗里的那一节）────── */
 
+export const PROXY_DIRECT_VALUE = '__proxy_direct__'
 export const PROXY_OTHER_CURRENT = '__proxy_other__'
 
 /** 出网代理一节的全部读数（弹窗的本地状态就是它） */
@@ -382,26 +445,31 @@ export const EMPTY_PROXY_SELECTION: ProxySelection = {
   poolError: '',
 }
 
-export async function fetchProxySelection(): Promise<ProxySelection> {
+export type UpdateSettingsTarget = 'server' | 'client'
+
+export async function fetchProxySelection(target: UpdateSettingsTarget = 'server'): Promise<ProxySelection> {
   const api = shared().workbuddyDesktop
   const selection: ProxySelection = { ...EMPTY_PROXY_SELECTION }
-  if (!api?.getUpdateProxy) return selection
+  const isClient = target === 'client'
+  const getProxy = isClient ? api?.getClientUpdateProxy : api?.getUpdateProxy
+  const getPool = isClient ? api?.getClientProxyPool : api?.getProxyPool
+  if (!getProxy) return selection
   try {
-    const data = await api.getUpdateProxy()
+    const data = await getProxy()
     if (!data || !Object.prototype.hasOwnProperty.call(data, 'proxy')) throw new Error('更新线路响应异常')
     selection.proxyChoice = data.proxy ?? null
     selection.proxyLoaded = true
   } catch {
-    /* 设置读不到：按直连显示，保存动作会把真实值带回来 */
+    /* 设置读不到：按默认系统代理显示，保存动作会把真实值带回来 */
   }
   try {
-    if (typeof api.getProxyPool !== 'function') throw new Error('桥未提供代理池方法')
-    const data = await api.getProxyPool()
+    if (typeof getPool !== 'function') throw new Error('桥未提供代理池方法')
+    const data = await getPool()
     const items = data?.items
     // 桥异常时可能 resolve 出 undefined 而不是 reject：不校验会伪装成「池里一条都没有」
     if (!Array.isArray(items)) throw new Error('代理池响应异常')
     selection.pool = items
-    acceptProxyPool(items)
+    if (!isClient) acceptProxyPool(items)
   } catch (error) {
     selection.pool = []
     selection.poolError = errorMessage(error)
@@ -409,22 +477,31 @@ export async function fetchProxySelection(): Promise<ProxySelection> {
   return selection
 }
 
-export async function saveProxy(value: string): Promise<{ choice: UpdateProxyChoice; saved: boolean } | null> {
+export async function saveProxy(
+  value: string,
+  target: UpdateSettingsTarget = 'server',
+): Promise<{ choice: UpdateProxyChoice; saved: boolean } | null> {
   if (value === PROXY_OTHER_CURRENT) return null
   const api = shared().workbuddyDesktop
-  if (!api?.setUpdateProxy) return null
+  const setter = target === 'client' ? api?.setClientUpdateProxy : api?.setUpdateProxy
+  if (!setter) return null
   const proxy = value === ''
     ? null
-    : { source: 'pool', proxyId: value.slice(POOL_VALUE_PREFIX.length) }
+    : value === PROXY_DIRECT_VALUE
+      ? { source: 'direct' }
+      : { source: 'pool', proxyId: value.slice(POOL_VALUE_PREFIX.length) }
   try {
-    const result = await api.setUpdateProxy({ proxy })
+    const result = await setter({ proxy })
     // 以后端回报的描述形态为准（含解析失败时的 error），不从本地猜
     const choice = result?.proxy ?? null
     const saved = result?.saved !== false
     if (!saved) toast(t('出网线路已切换，但写入磁盘失败（重启后会恢复原线路）'), 'err')
-    else toast(choice
-      ? t('✅ 更新出网已切换为 {label}', { label: choice.label || t('指定代理') })
-      : t('✅ 更新出网已切换为直连'))
+    else {
+      const choiceSource = choice?.config?.source || choice?.source
+      if (!choice || choiceSource === 'system') toast(t('✅ 更新出网已切换为系统代理'))
+      else if (choiceSource === 'direct') toast(t('✅ 更新出网已切换为直连'))
+      else toast(t('✅ 更新出网已切换为 {label}', { label: choice.label || t('指定代理') }))
+    }
     return { choice, saved }
   } catch (error) {
     toast(t('保存失败：{error}', { error: errorMessage(error) }), 'err')
@@ -432,31 +509,39 @@ export async function saveProxy(value: string): Promise<{ choice: UpdateProxyCho
   }
 }
 
-export function buildProxyPick(selection: ProxySelection): {
+export function buildProxyPick(
+  selection: ProxySelection,
+  target: UpdateSettingsTarget = 'server',
+): {
   current: string
   items: Array<{ value: string; label: string; disabled?: boolean }>
   selected: { value: string; label: string } | undefined
   broken: boolean
   title: string
 } {
+  const isClient = target === 'client'
   const proxy = selection.proxyChoice
   const source = proxy?.config?.source || proxy?.source
   const label = proxy?.label || (source === 'custom' ? t('自定义代理') : t('已设置'))
   const poolItems = Array.isArray(selection.pool) ? selection.pool : []
   const broken = Boolean(proxy?.error)
-  // 坏形状）落到占位项 —— 绝不能回落成「直连」
+  // 坏形状落到占位项 —— 绝不能回落成默认项
   let current = ''
-  if (source === 'pool' && proxy?.config?.proxyId) current = `${POOL_VALUE_PREFIX}${proxy.config.proxyId}`
-  else if (proxy) current = PROXY_OTHER_CURRENT
+  if (source === 'direct') current = PROXY_DIRECT_VALUE
+  else if (source === 'pool' && proxy?.config?.proxyId) current = `${POOL_VALUE_PREFIX}${proxy.config.proxyId}`
+  else if (proxy && source !== 'system') current = PROXY_OTHER_CURRENT
 
-  const items: Array<{ value: string; label: string; disabled?: boolean }> = [{ value: '', label: t('直连') }]
+  const items: Array<{ value: string; label: string; disabled?: boolean }> = [
+    { value: '', label: t('系统代理') },
+    { value: PROXY_DIRECT_VALUE, label: t('直连') },
+  ]
   for (const item of poolItems) {
     // 「名字（协议 主机:端口）」—— 与账号页代理列、账号弹窗的代理表单同一格式。
     // 禁用项置灰：指定的更新出口解析失败时不会回退直连
     items.push({
       value: `${POOL_VALUE_PREFIX}${item.id}`,
       label: poolItemLabel(item),
-      disabled: item.enabled === false,
+      disabled: item.enabled === false || Boolean(item.resolveError),
     })
   }
   if (selection.pool === null) {
@@ -466,7 +551,11 @@ export function buildProxyPick(selection: ProxySelection): {
   } else if (!poolItems.length) {
     items.push({
       value: '__hint_pool__',
-      label: selection.poolError ? t('代理列表读取失败') : t('还没有代理（去「网络代理」页添加）'),
+      label: selection.poolError
+        ? t('代理列表读取失败')
+        : isClient
+          ? t('还没有本机代理（去「网络代理 → 本机」添加）')
+          : t('还没有代理（去「网络代理」页添加）'),
       disabled: true,
     })
   }
@@ -485,7 +574,9 @@ export function buildProxyPick(selection: ProxySelection): {
     selected: items.find(item => item.value === current),
     broken,
     title: broken
-      ? t('当前线路不可用：{error}；请重新选择代理或切回直连', { error: String(proxy?.error || '') })
-      : t('检查更新与下载安装包使用所选线路；未选择代理时先直连，失败后尝试 EasyClash 混合端口；指定代理不可用时不会自动改走直连。'),
+      ? t('当前线路不可用：{error}；请重新选择代理或切回系统代理', { error: String(proxy?.error || '') })
+      : isClient
+        ? t('桌面客户端检查与下载安装包所选线路；默认跟随系统代理，也可切换为直连或「网络代理 → 本机」中的代理节点。')
+        : t('软件更新与插件获取下载共用所选线路；默认跟随系统代理，也可切换为直连或指定代理节点。'),
   }
 }

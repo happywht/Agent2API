@@ -1,4 +1,4 @@
-import { t } from './i18n'
+import { locale, t } from './i18n'
 import { formatUnitCompact, numberLocaleTag } from './units'
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -54,7 +54,8 @@ const PROVIDER_LABELS: Record<string, string> = {
   'minimax-code-global': 'MiniMax Code 国际版',
   stepfun: '阶跃星辰',
   baidu: '文心一言',
-  siliconflow: 'SiliconFlow',
+  'siliconflow-cn': '硅基流动 国内版',
+  siliconflow: '硅基流动 国际版',
   astudio: 'AStudio',
   quwork: 'QuWork',
   loomy: 'Loomy',
@@ -133,6 +134,17 @@ export function formatNumber(num?: number | null): string {
   return Math.round(num).toLocaleString(numberLocaleTag())
 }
 
+/** 余额和额度保留最多两位小数；请求次数等计数继续走 formatNumber。 */
+export function formatUsageNumber(num?: number | null): string {
+  if (num === undefined || num === null || !Number.isFinite(num)) return '0'
+  const rounded = Number(num.toFixed(2))
+  if (rounded === 0 && num !== 0) {
+    const threshold = (0.01).toLocaleString(numberLocaleTag())
+    return num < 0 ? `>-${threshold}` : `<${threshold}`
+  }
+  return (Object.is(rounded, -0) ? 0 : rounded).toLocaleString(numberLocaleTag())
+}
+
 export function formatPercent(ratioOrPercent?: number | null, isRatio = false): string {
   if (ratioOrPercent === undefined || ratioOrPercent === null || !Number.isFinite(ratioOrPercent)) {
     return '0%'
@@ -161,12 +173,13 @@ export function formatRelativeTime(timestampMs?: number | null): string {
   const diffSec = Math.round((ts - Date.now()) / 1000)
   const absSec = Math.abs(diffSec)
   if (absSec < 45) return diffSec >= 0 ? t('即将') : t('刚刚')
+  const relativeTime = new Intl.RelativeTimeFormat(locale(), { numeric: 'always' })
   const mins = Math.round(absSec / 60)
-  if (mins < 60) return diffSec >= 0 ? `${mins} 分钟后` : `${mins} 分钟前`
+  if (mins < 60) return relativeTime.format(diffSec >= 0 ? mins : -mins, 'minute')
   const hours = Math.round(mins / 60)
-  if (hours < 24) return diffSec >= 0 ? `${hours} 小时后` : `${hours} 小时前`
+  if (hours < 24) return relativeTime.format(diffSec >= 0 ? hours : -hours, 'hour')
   const days = Math.round(hours / 24)
-  if (days < 60) return diffSec >= 0 ? `${days} 天后` : `${days} 天前`
+  if (days < 60) return relativeTime.format(diffSec >= 0 ? days : -days, 'day')
   return formatDateTime(ts)
 }
 

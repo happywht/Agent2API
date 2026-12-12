@@ -1,7 +1,9 @@
 import { apiCall } from './client'
+import { watchClaimVerification } from './claim-verification'
 import type {
   ActivityRunStatus,
   AutoState,
+  BenefitKind,
   CheckinAccount,
   CheckinCenter,
   CheckinResult,
@@ -27,6 +29,7 @@ import type { PluginTaskRow } from '../../../ui-shared/plugin-task-types'
 export type {
   ActivityRunStatus,
   AutoState,
+  BenefitKind,
   BenefitRedemptionResult,
   CampaignClaimResult,
   CampaignEntry,
@@ -232,8 +235,13 @@ export function deleteCheckinSchedule(id: string): Promise<unknown> {
   return apiCall(`/api/checkin-schedules/${encodeURIComponent(id)}/delete`, { method: 'POST' })
 }
 
-export function runCheckinSchedule(id: string): Promise<CheckinResult & AutoState> {
-  return apiCall<CheckinResult & AutoState>(`/api/checkin-schedules/${encodeURIComponent(id)}/run`, { method: 'POST' })
+export async function runCheckinSchedule(id: string): Promise<CheckinResult & AutoState> {
+  const stop = watchClaimVerification()
+  try {
+    return await apiCall<CheckinResult & AutoState>(`/api/checkin-schedules/${encodeURIComponent(id)}/run`, { method: 'POST' })
+  } finally {
+    stop()
+  }
 }
 
 export function saveKeepalive(models: string[], apiKeyId?: string | null): Promise<KeepaliveState> {
@@ -284,10 +292,14 @@ export function getOfficeaceSubscription(id: string): Promise<OfficeaceSubscript
   return apiCall<OfficeaceSubscriptionState>(`${accountPath(id)}/officeace-subscription`)
 }
 
-export function activateOfficeaceSubscription(id: string, confirmAgreements: boolean): Promise<OfficeaceSubscriptionResult> {
+export function activateOfficeaceSubscription(
+  id: string,
+  confirmAgreements: boolean,
+  agreements?: Array<{ statement: string; version: string }>,
+): Promise<OfficeaceSubscriptionResult> {
   return apiCall<OfficeaceSubscriptionResult>(`${accountPath(id)}/officeace-subscription/activate`, {
     method: 'POST',
-    body: { confirmAgreements },
+    body: { confirmAgreements, agreements },
   })
 }
 

@@ -58,6 +58,8 @@ export type LoginOptions = {
   locale?: string
   proxy?: unknown
   requestId?: string
+  /** 使用系统浏览器时是否自动打开默认浏览器（默认 true；false 表示仅生成链接供复制）。 */
+  autoOpenBrowser?: boolean
 }
 
 /** 共享登录桥推送的公开进度；设备授权只展示 userCode，不展示 device_code 或凭证。 */
@@ -70,6 +72,10 @@ export type LoginProgress = {
   instructions?: string
   hint?: string
   userCode?: string
+  /** 系统浏览器模式下已通过白名单校验的授权链接（仅驻留当前等待态内存）。 */
+  authUrl?: string
+  /** 本次授权是否已自动唤起系统浏览器。 */
+  browserOpened?: boolean
   managedLogin?: boolean
   methodIndex?: number
   remainingMs?: number
@@ -110,6 +116,9 @@ export type CustomProviderRecord = {
   /** 客户端形态伪装（预置卡写入的记录字段）：'opencode' = 按官方 CLI 形状补齐请求 */
   clientEmulation?: string
   urlSuffix?: string
+  headers?: Record<string, string>
+  extraBody?: Record<string, unknown>
+  extraBodyMode?: 'default' | 'override' | string
   models?: Array<{ id?: unknown }>
   /**
    * 余额查询方案（预置卡写入的记录字段，见 `custom_providers::BALANCE_SCHEMES`）：
@@ -127,6 +136,7 @@ export type CustomProviderRecord = {
 export type PresetRecord = {
   key: string
   name: string
+  aliases?: string[]
   sponsored?: boolean
   userAgentOverridable?: boolean
   protocol?: string
@@ -352,6 +362,7 @@ export async function accountRequest(method: string, path: string, body?: unknow
     throw new Error(t('桌面运行时不可用（Tauri 未初始化）'))
   }
   const result = await internals.invoke('api_request', {
+      connection: window.wbServerConnection,
     request: { method, path, body: body === undefined ? null : body },
   })
   if (result && typeof result === 'object') {
@@ -372,6 +383,7 @@ export const desktopImportRequest: DesktopImportRequest = async <T,>(method: 'GE
   if (!expected || options.retry !== 'never' || bridge.workbuddyDesktop?.platform !== 'windows'
     || typeof bridge.__TAURI_INTERNALS__?.invoke !== 'function') throw new Error('desktop_import_unavailable')
   const result = await bridge.__TAURI_INTERNALS__.invoke('api_request', {
+      connection: window.wbServerConnection,
     request: { method, path, body: body === undefined ? null : body, retry: 'never' },
   })
   if (result && typeof result === 'object') {
@@ -489,7 +501,7 @@ export async function saveAccountProxySelection(result: LoginResult, proxy: unkn
   let warning = t('旧网关未确认代理同次保存，已使用兼容接口保存；请在账号设置中确认代理选择。')
   try {
     if (typeof id !== 'string' || !id) throw new Error('Missing account ID')
-    await accountRequest('PATCH', `/api/accounts/${encodeURIComponent(id)}`, { proxy: proxy ?? { source: 'direct' } })
+    await accountRequest('PATCH', `/api/accounts/${encodeURIComponent(id)}`, { proxy: proxy ?? null })
   } catch {
     warning = t('账号已添加，但代理选择未确认保存；请在账号设置中重新检查。')
   }
@@ -515,11 +527,16 @@ export async function startLogin(
     const bridge = shared().workbuddyDesktop
     let result: unknown
     if (bridge?.platform !== 'web') {
-      const internals = shared().__TAURI_INTERNALS__
-      if (!internals?.invoke) throw new Error(t('桌面运行时不可用（Tauri 未初始化）'))
-      result = await internals.invoke('start_login', {
-        provider, edition, mode, socialRestore: socialRestore === true, options,
-      })
+      if (bridge?.startLogin) {
+        result = await bridge.startLogin(edition, mode, provider, socialRestore, options)
+      } else {
+        const internals = shared().__TAURI_INTERNALS__
+        if (!internals?.invoke) throw new Error(t('桌面运行时不可用（Tauri 未初始化）'))
+        result = await internals.invoke('start_login', {
+          connection: window.wbServerConnection,
+          provider, edition, mode, socialRestore: socialRestore === true, options,
+        })
+      }
     } else {
       if (!bridge?.startLogin) throw new Error(t('共享登录桥不可用，请重新打开面板'))
       result = await bridge.startLogin(edition, mode, provider, socialRestore, options)

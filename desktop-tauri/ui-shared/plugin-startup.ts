@@ -84,17 +84,24 @@ export function pluginPhaseDetail(status: PluginLoadStatus | null | undefined, t
 
 type View = { value: PluginStartupSnapshot | null; error: string; receivedAt: number; unavailable: boolean }
 let view: View = { value: null, error: '', receivedAt: 0, unavailable: false }
+let packStatusMap = new Map<string, PluginLoadStatus>()
 const listeners = new Set<() => void>()
 export const subscribePluginStartup = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
 export const getPluginStartup = () => view
-function publish(patch: Partial<View>) { view = { ...view, ...patch }; listeners.forEach(listener => listener()) }
+function publish(patch: Partial<View>) {
+  view = { ...view, ...patch }
+  if ('value' in patch) {
+    packStatusMap = new Map((view.value?.packs || []).map(pack => [pack.id, pack.startup]))
+  }
+  listeners.forEach(listener => listener())
+}
 let wake: ((reusePending?: boolean) => void) | undefined
 export function refreshPluginStartup() { wake?.() }
 export function refreshPluginStartupIfIdle() { wake?.(true) }
 
 export function startPluginStartupPolling(options: {
   read(signal: AbortSignal): Promise<PluginStartupSnapshot>
-  refresh(): Promise<unknown>
+  refresh(options?: { force?: boolean }): Promise<unknown>
   session(): PluginStartupSnapshot | null | undefined
   onChange?(): void
 }) {
@@ -105,15 +112,35 @@ export function startPluginStartupPolling(options: {
   let controller: AbortController | undefined
   let syncing: Promise<void> | null = null
   let syncAgain = false
+  let syncForce = false
+  let latestSnapshot: PluginStartupSnapshot | null = null
   let lastAvailable = ''
   let failures = 0
   publish({ value: null, error: '', receivedAt: 0, unavailable: false })
-  const sync = () => {
+  const sync = (force: boolean) => {
+    if (force) syncForce = true
     if (syncing) { syncAgain = true; return }
     syncing = (async () => {
+      let nextForce = force
       do {
         syncAgain = false
-        try { await options.refresh() } catch { /* 会话读取错误由账号页展示 */ }
+        const runForce = nextForce || syncForce
+        syncForce = false
+        try { await options.refresh({ force: runForce }) } catch { /* 会话读取错误由账号页展示 */ }
+        // 首次启动复用了在途 /api/session（force=false）时，落定后再核对一次快照；
+        // 仅当回来的会话快照确实落后于最新插件可用性时才补一次强制刷新。
+        if (!disposed && !runForce && !syncAgain && latestSnapshot && !latestSnapshot.booting) {
+          const after = options.session()
+          if (after && (
+            after.bootId !== latestSnapshot.bootId
+            || after.availabilityRevision !== latestSnapshot.availabilityRevision
+            || Boolean(after.booting) !== Boolean(latestSnapshot.booting)
+          )) {
+            syncAgain = true
+            syncForce = true
+          }
+        }
+        nextForce = false
       } while (!disposed && syncAgain)
     })().finally(() => { syncing = null })
   }
@@ -129,14 +156,35 @@ export function startPluginStartupPolling(options: {
       if (!next || typeof next.bootId !== 'string' || typeof next.revision !== 'string'
         || !next.providers || !Array.isArray(next.packs)) throw new Error('Invalid plugin startup status')
       failures = 0
-      const changed = view.value?.bootId !== next.bootId || view.value?.revision !== next.revision
-      publish({ value: next, error: next.error || '', receivedAt: Date.now(), unavailable: false })
-      if (changed) options.onChange?.()
+      const prev = view.value
+      const changed = !prev || prev.bootId !== next.bootId || prev.revision !== next.revision
+      const metaChanged = !prev
+        || prev.availabilityRevision !== next.availabilityRevision
+        || Boolean(prev.pending) !== Boolean(next.pending)
+        || Boolean(prev.booting) !== Boolean(next.booting)
+        || (prev.error || '') !== (next.error || '')
+        || view.error !== (next.error || '')
+        || view.unavailable
+        || prev.scriptOperation?.active !== next.scriptOperation?.active
+        || prev.scriptOperation?.target?.id !== next.scriptOperation?.target?.id
+        || (prev.scriptOperation?.error || '') !== (next.scriptOperation?.error || '')
+        || prev.scriptOperation?.updatedAt !== next.scriptOperation?.updatedAt
+      if (changed || metaChanged || next.pending) {
+        publish({ value: next, error: next.error || '', receivedAt: Date.now(), unavailable: false })
+      }
+      if (prev && (prev.bootId !== next.bootId || prev.revision !== next.revision)) options.onChange?.()
+      latestSnapshot = next
       const availability = `${next.bootId}:${next.availabilityRevision}:${Boolean(next.booting)}`
       const session = options.session()
-      if ((lastAvailable && lastAvailable !== availability || !session
-        || session.bootId !== next.bootId || session.availabilityRevision !== next.availabilityRevision
-        || Boolean(session.booting) !== Boolean(next.booting)) && (!next.booting || !session)) sync()
+      const availabilityChanged = Boolean(lastAvailable && lastAvailable !== availability)
+      const sessionStale = Boolean(session && (
+        session.bootId !== next.bootId
+        || session.availabilityRevision !== next.availabilityRevision
+        || Boolean(session.booting) !== Boolean(next.booting)
+      ))
+      if ((availabilityChanged || !session || sessionStale) && (!next.booting || !session)) {
+        sync(availabilityChanged || sessionStale)
+      }
       lastAvailable = availability
     } catch (error) {
       if (disposed) return
@@ -175,7 +223,7 @@ export function startPluginStartupPolling(options: {
 }
 
 export function startupForPack(id: string, fallback?: PluginLoadStatus | null): PluginLoadStatus | null | undefined {
-  const live = view.value?.packs.find(pack => pack.id === id)?.startup
+  const live = packStatusMap.get(id)
   return fallback && (!live || fallback.updatedAt > live.updatedAt) ? fallback : live || fallback
 }
 export function hiddenWithStartup(hidden: HiddenAccountsSummary): HiddenAccountsSummary {

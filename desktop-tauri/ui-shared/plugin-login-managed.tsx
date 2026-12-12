@@ -1,6 +1,8 @@
 import * as React from 'react'
 import { Alert, Button, Input, Label, Spinner } from '@ui'
 import type { LoginRequest } from './plugin-login-interaction'
+import { useLoginNoAutoOpen } from './login-browser-prefs'
+import { PluginLoginExternalLink } from './plugin-login-external-link'
 
 export type ManagedInteraction = {
   type: 'managed'
@@ -47,6 +49,18 @@ const text = (value: unknown, limit = 512): value is string => typeof value === 
   && value.length <= limit && !/[\u0000-\u001f\u007f]/.test(value)
 const managedId = (value: unknown, limit = 512): value is string => text(value, limit) && value.trim() === value
 const MANAGED_WAIT_PHASES: readonly string[] = ['waiting', 'saving', 'saved', 'failed', 'canceled', 'unconfirmed']
+
+/** 仅提取有限层级的文本错误，兼容 Error、裸字符串及桥返回的 { success: false, error } 信封，不序列化整包。 */
+function failureMessage(failure: unknown, depth = 0): string {
+  if (typeof failure === 'string') return failure.trim()
+  if (failure instanceof Error) return failure.message.trim()
+  if (!record(failure) || depth > 3) return ''
+  for (const key of ['message', 'error', 'msg', 'reason']) {
+    const found = failureMessage(failure[key], depth + 1)
+    if (found) return found
+  }
+  return ''
+}
 
 /** 只查看既有桥包装层；外层 ok/summary 不能覆盖内部 managed 保存事实。 */
 export function managedLoginWaitRecord(value: unknown): Record<string, unknown> | undefined {
@@ -240,6 +254,8 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
 }) {
   const [busy, setBusy] = React.useState('')
   const [opening, setOpening] = React.useState(false)
+  const [noAutoOpen] = useLoginNoAutoOpen()
+  const [externalOpened, setExternalOpened] = React.useState<boolean | undefined>(undefined)
   const [attempted, setAttempted] = React.useState(attemptedBefore)
   const [expired, setExpired] = React.useState(false)
   const [error, setError] = React.useState('')
@@ -256,8 +272,8 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
   const sourceGeneration = React.useRef(managedLoginSourceGeneration())
   const alive = React.useRef(true)
   const used = React.useRef(attemptedBefore)
-  const latest = React.useRef({ step, deadline, scope, request, refresh, accept, onSubmitting, openExternal, openEmbedded })
-  latest.current = { step, deadline, scope, request, refresh, accept, onSubmitting, openExternal, openEmbedded }
+  const latest = React.useRef({ step, deadline, scope, request, refresh, accept, onSubmitting, openExternal, openEmbedded, noAutoOpen })
+  latest.current = { step, deadline, scope, request, refresh, accept, onSubmitting, openExternal, openEmbedded, noAutoOpen }
   const current = () => alive.current && sourceGeneration.current === managedLoginSourceGeneration()
     && latest.current.scope.current() && performance.now() < latest.current.deadline
   const scopeKey = scope.key
@@ -314,6 +330,11 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
       || step.status !== 'ready' || !step.browser || !managedBrowserUrl(step.browser.url)) return
     browserOpened.current = true
     markBrowserOpened?.()
+    if (step.browser.browserMode === 'external' && latest.current.noAutoOpen) {
+      setExternalOpened(false)
+      setNotice(t('已生成授权链接（未自动打开浏览器），请复制链接到目标浏览器完成登录。'))
+      return
+    }
     void open(true)
   }, [scopeKey, stepKey, step.status, scopeAlive, busy, expired, callbackSent])
 
@@ -381,8 +402,8 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
 
   async function submitCallback() {
     if (controller.current || callbackLocked.current || !current() || step.status !== 'ready' || !step.browser?.manualCallback) return
-    const callbackUrl = input.current?.value || ''
-    if (!callbackUrl.trim()) return
+    const callbackUrl = (input.current?.value || '').trim()
+    if (!callbackUrl) return
     try {
       const url = new URL(callbackUrl)
       if (callbackUrl.length > 32768 || /[\u0000-\u0020\u007f]/.test(callbackUrl)
@@ -391,8 +412,8 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
     const abort = new AbortController()
     controller.current = abort
     const context = latest.current
-    callbackLocked.current = true; markCallbackSubmitted(true)
-    setBusy('submitting'); setError(''); setNotice(''); setCallbackSent(true); clearInput()
+    // 发送中仅靠 controller/busy 防连点，不提前锁死或清空输入框；仅后端确认受理后才锁定该步提交。
+    setBusy('submitting'); setError(''); setNotice('')
     context.onSubmitting(true, owner.current)
     try {
       const reply = await untilAborted(context.request<unknown>('POST', '/api/session/login/interaction', {
@@ -400,14 +421,18 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
       }, { signal: abort.signal }), abort.signal)
       if (!current() || abort.signal.aborted || managedStepKey(latest.current.step) !== stepKey || latest.current.scope.key !== scopeKey) return
       if (record(reply) && reply.retryable === true && reply.accepted !== true) {
-        callbackLocked.current = false; markCallbackSubmitted(false)
-        setCallbackSent(false)
-        setError(t('回调未被接受，请重新复制本次登录的完整回调地址'))
+        const hint = text(reply.hint, 512) ? reply.hint.trim() : ''
+        setError(hint ? t(hint) : t('回调未被接受，请重新复制本次登录的完整回调地址'))
       } else if (record(reply) && reply.accepted === true) {
+        callbackLocked.current = true; markCallbackSubmitted(true)
+        setCallbackSent(true); clearInput()
         setNotice(t('回调已提交，仍需等待网关确认账号登录完成。'))
       } else setError(t('授权回调提交结果未确认，请刷新当前步骤；不会自动重发。'))
-    } catch {
-      if (current() && !abort.signal.aborted) setError(t('授权回调提交结果未确认，请刷新当前步骤；不会自动重发。'))
+    } catch (failure) {
+      if (current() && !abort.signal.aborted) {
+        const message = failureMessage(failure)
+        setError(text(message, 512) ? t(message) : t('授权回调提交结果未确认，请刷新当前步骤；不会自动重发。'))
+      }
     } finally {
       context.onSubmitting(false, owner.current)
       if (controller.current === abort) controller.current = null
@@ -426,15 +451,19 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
       if (step.browser.browserMode === 'embedded') {
         if (!latest.current.openEmbedded) throw new Error('embedded_login_unavailable')
         await latest.current.openEmbedded(step.flow, step.id)
-      } else { await latest.current.openExternal(step.browser.url) }
+      } else {
+        await latest.current.openExternal(step.browser.url)
+        if (current()) setExternalOpened(true)
+      }
       if (!current()) return
       setNotice(step.browser.browserMode === 'embedded'
         ? t('已打开官方授权窗口，请在弹出的窗口中完成登录；如果未看到窗口，可点击下方按钮重新打开。')
-        : t('已打开系统浏览器授权页，请在浏览器中完成登录；如果页面未切换到前台，可切到浏览器查看或点击下方按钮重新打开。'))
+        : t('已打开系统浏览器授权页，请在浏览器中完成登录；如果页面未切换到前台，可切到浏览器查看或复制上方链接。'))
     }
     catch {
       if (!current()) return
-      if (auto) setAutoOpenNotice(t('未能自动打开官方授权页，请点击下方按钮手动打开。'))
+      if (step.browser.browserMode === 'external') setExternalOpened(false)
+      if (auto) setAutoOpenNotice(t('未能自动打开官方授权页，请复制上方链接或手动打开。'))
       else setError(t('打开授权页失败，请刷新当前步骤后重试。'))
     } finally {
       if (alive.current) setOpening(false)
@@ -454,14 +483,27 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
     </Button> : null}
     {step.browser ? <>
       {autoOpenNotice ? <p role='status' className='text-xs text-muted-foreground'>{autoOpenNotice}</p> : null}
-      <Button variant='outline' disabled={disabled || callbackSent} onClick={() => void open()}>
-        {opening ? <Spinner /> : null}{autoOpenNotice ? t('打开官方授权页') : t('重新打开官方授权页')}
-      </Button>
+      {step.browser.browserMode === 'external' ? (
+        <PluginLoginExternalLink
+          id={`managed-auth-url-${step.id}`}
+          url={step.browser.url}
+          browserOpened={externalOpened}
+          opening={opening || disabled || callbackSent}
+          showNoAutoOpen={false}
+          onOpenExternal={disabled || callbackSent ? undefined : () => void open(false)}
+          onCopied={ok => setNotice(ok ? t('授权链接已复制，请粘贴到目标浏览器完成登录。') : t('请手动复制选中的链接'))}
+          t={t}
+        />
+      ) : (
+        <Button variant='outline' disabled={disabled || callbackSent} onClick={() => void open()}>
+          {opening ? <Spinner /> : null}{autoOpenNotice ? t('打开官方授权页') : t('重新打开官方授权页')}
+        </Button>
+      )}
       {step.browser.manualCallback ? <>
         <p className='text-xs text-muted-foreground'>{t('授权完成后如未自动返回，请粘贴本次完整回调地址。打开浏览器不代表登录成功。')}</p>
         <Label>{t('完整回调地址（原样提交）')}
           <Input ref={input} type='password' autoComplete='off' autoCapitalize='none' spellCheck={false}
-            disabled={disabled || callbackSent} maxLength={32768} onChange={event => { setHasCallback(Boolean(event.currentTarget.value)); setError(''); setNotice('') }} />
+            disabled={disabled || callbackSent} maxLength={32768} onChange={event => { setHasCallback(Boolean(event.currentTarget.value.trim())); setError(''); setNotice('') }} />
         </Label>
         <Button variant='outline' disabled={disabled || callbackSent || !hasCallback} onClick={() => void submitCallback()}>
           {busy ? <Spinner /> : null}{t('提交授权回调')}

@@ -16,6 +16,7 @@ use crate::server::{access, api::model_access, ServerState};
 
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const COALESCE: Duration = Duration::from_millis(150);
+const SSE_CACHE_CONTROL: &str = "no-cache, no-store, no-transform";
 
 mod deadline;
 mod external;
@@ -36,8 +37,7 @@ fn authorized(headers: &HeaderMap) -> bool {
         return true;
     }
     if let Ok(access) = model_access::authenticate(headers, "") {
-        return !access.scope.as_ref().is_some_and(|scope|
-            scope.restricts_models() || scope.restricts_providers());
+        return !access.scope.as_ref().is_some_and(crate::server::core::key_scope::KeyScope::is_restricted);
     }
     !access::panel_gate() && !access::panel_auth_enabled()
         && crate::server::config::current().active_api_keys().is_empty()
@@ -110,7 +110,7 @@ fn revision_response(topic: RevisionTopic, headers: HeaderMap, stopping: Cancell
         Some((Ok::<_, Infallible>(event), current))
     });
     let mut response = Sse::new(stream).into_response();
-    response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("cache-control", HeaderValue::from_static(SSE_CACHE_CONTROL));
     response.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
     response
 }
@@ -194,7 +194,7 @@ pub async fn events(
         Some((Ok::<_, Infallible>(event), current))
     });
     let mut response = Sse::new(stream).into_response();
-    response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("cache-control", HeaderValue::from_static(SSE_CACHE_CONTROL));
     response.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
     response
 }

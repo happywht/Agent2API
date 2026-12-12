@@ -11,6 +11,7 @@ import {
   saveAutoContinue,
   saveCompatSwitch,
   saveDebugMode,
+  savePrivacyQuickSettings,
   saveRetrySettings,
   saveTimeoutSettings,
   type ForwardingBundle,
@@ -25,6 +26,9 @@ import {
   providerDisplayName,
 } from '../core/format'
 import { formatCost, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
+import { t } from '../core/i18n'
+import { logContext, logSource, logSummary } from '../../../ui-shared/logs'
+import { describeRequestProtocol } from '../../../ui-shared/request-protocol'
 import { baseLabel, normalizeBase } from '../core/servers'
 import { store, useStore } from '../core/store'
 import {
@@ -176,19 +180,6 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
           placeholder='例如 192.168.1.10:3065 或 https://gw.example.com'
         />
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-          <button
-            type='button'
-            className='fc-btn is-sm is-pill'
-            onClick={() => {
-              setName('本地调试网关')
-              setAddress('http://127.0.0.1:3065')
-            }}
-          >
-            填入 127.0.0.1:3065
-          </button>
-        </div>
-
         <div style={{ display: 'flex', gap: 8 }}>
           {editId ? (
             <button
@@ -219,6 +210,20 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
 }
 
 /* ─── 2. 请求日志抽屉 ────────────────────────────────────── */
+
+function streamModeLabel(row: RequestRow): string {
+  if (row.isStream === true) return '流式'
+  if (row.isStream === false) return '非流式'
+  if (
+    row.firstResponseMs !== null
+    && row.firstResponseMs !== undefined
+    && row.firstResponseMs > 0
+    && (row.durationMs ?? 0) > row.firstResponseMs
+  ) {
+    return '流式'
+  }
+  return ''
+}
 
 type ReqFilter = 'all' | 'ok' | 'error' | 'running'
 
@@ -325,6 +330,22 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
             <div className='fc-mono' style={{ fontSize: 13.5, fontWeight: 700 }}>
               {selected.model || selected.clientModel || '未知模型'}
             </div>
+            {(() => {
+              const proto = describeRequestProtocol(selected.clientProtocol, selected.upstreamProtocol, undefined, {
+                provider: selected.provider,
+                isStream: selected.isStream,
+              })
+              const streamLabel = streamModeLabel(selected)
+              return proto.inlineText || streamLabel ? (
+                <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+                  {proto.inlineText ? (
+                    <>协议：<span className='fc-mono'>{proto.inlineText}</span></>
+                  ) : null}
+                  {proto.inlineText && streamLabel ? ' · ' : null}
+                  {streamLabel || null}
+                </div>
+              ) : null
+            })()}
             <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
               状态码：{selected.status ?? '进行中'} · 耗时：{formatDuration(selected.durationMs)}
             </div>
@@ -372,6 +393,11 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
         entries.map((row, idx) => {
           const ok = row.status && row.status >= 200 && row.status < 300
           const running = !row.status
+          const proto = describeRequestProtocol(row.clientProtocol, row.upstreamProtocol, undefined, {
+            provider: row.provider,
+            isStream: row.isStream,
+          })
+          const streamLabel = streamModeLabel(row)
           return (
             <RecordCard
               key={row.rowId || row.id || idx}
@@ -401,6 +427,27 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
                   {running ? '进行中' : `HTTP ${row.status}`}
                 </TonalChip>
               </div>
+              {proto.mainLabel || streamLabel ? (
+                <div
+                  className='fc-mono'
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 1,
+                    fontSize: 11.5,
+                    color: 'var(--fc-text-secondary)',
+                  }}
+                >
+                  <span>
+                    {proto.mainLabel || ''}
+                    {proto.mainLabel && streamLabel ? ' · ' : ''}
+                    {streamLabel || ''}
+                  </span>
+                  {proto.subLabel ? (
+                    <span style={{ color: 'var(--fc-text-tertiary)' }}>↳ {proto.subLabel}</span>
+                  ) : null}
+                </div>
+              ) : null}
               <div
                 style={{
                   display: 'flex',
@@ -498,8 +545,9 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
                     try {
                       await saveDebugMode(next)
                       store.toast(next ? '已开启调试日志' : '已关闭调试日志', 'success')
-                    } catch {
+                    } catch (err) {
                       setDebugMode(!next)
+                      store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
                     }
                   }}
                 />
@@ -523,9 +571,13 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
               type='button'
               className='fc-btn is-danger is-sm is-pill'
               onClick={async () => {
-                await clearLogs().catch(() => {})
-                setLogs([])
-                store.toast('已清空运行日志', 'success')
+                try {
+                  await clearLogs()
+                  setLogs([])
+                  store.toast('已清空运行日志', 'success')
+                } catch (err) {
+                  store.toast(err instanceof Error ? err.message : '清理失败', 'danger')
+                }
               }}
             >
               清空
@@ -541,11 +593,29 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           const lvl = (entry.level || 'info').toLowerCase()
           const tone =
             lvl === 'error' ? 'danger' : lvl === 'warn' || lvl === 'warning' ? 'warning' : 'neutral'
+          const source = logSource(entry, t)
+          const summary = logSummary(entry, t)
+          const context = logContext(entry, t)
           return (
-            <RecordCard key={`${entry.ts}-${idx}`}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <TonalChip tone={tone}>{(entry.level || 'INFO').toUpperCase()}</TonalChip>
-                <span className='fc-mono' style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+            <RecordCard key={`${entry.id ?? entry.ts}-${idx}`}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <TonalChip tone={tone}>{(entry.level || 'INFO').toUpperCase()}</TonalChip>
+                  {source && source !== '—' ? (
+                    <span
+                      style={{
+                        fontSize: 11.5,
+                        color: 'var(--fc-text-secondary)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {source}
+                    </span>
+                  ) : null}
+                </div>
+                <span className='fc-mono' style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', flexShrink: 0 }}>
                   {formatDateTime(entry.ts)}
                 </span>
               </div>
@@ -557,8 +627,20 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
                   whiteSpace: 'pre-wrap',
                 }}
               >
-                {entry.message}
+                {summary}
               </div>
+              {context ? (
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    lineHeight: 1.45,
+                    color: 'var(--fc-text-tertiary)',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {context}
+                </div>
+              ) : null}
             </RecordCard>
           )
         })
@@ -686,30 +768,113 @@ export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
             <CommonSwitch
               checked={Boolean(bundle?.autoContinue?.autoContinue)}
               onChange={async next => {
-                setBundle(prev =>
-                  prev ? { ...prev, autoContinue: { ...prev.autoContinue, autoContinue: next } } : prev,
+                const prev = bundle
+                setBundle(cur =>
+                  cur ? { ...cur, autoContinue: { ...cur.autoContinue, autoContinue: next } } : cur,
                 )
-                await saveAutoContinue({ autoContinue: next }).catch(() => {})
-                store.toast('已更新自动续写', 'success')
+                try {
+                  await saveAutoContinue({ autoContinue: next })
+                  store.toast('已更新自动续写', 'success')
+                } catch (err) {
+                  setBundle(prev)
+                  store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
+                }
+              }}
+            />
+          }
+        />
+        <ListItem
+          icon='sliders'
+          title='关键词替换'
+          subtitle='按词表替换或删除出站请求中的指定文本与表头'
+          trailing={
+            <CommonSwitch
+              checked={Boolean(bundle?.sanitize)}
+              onChange={async next => {
+                const prev = bundle
+                setBundle(cur => (cur ? { ...cur, sanitize: next } : cur))
+                try {
+                  await saveCompatSwitch('sanitize', next)
+                  store.toast('已更新关键词替换', 'success')
+                } catch (err) {
+                  setBundle(prev)
+                  store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
+                }
               }}
             />
           }
         />
         <ListItem
           icon='shield'
-          title='敏感客户端指纹清洗'
-          subtitle='剥离下游请求中易触发上游风控的特征词'
+          title='隐私脱敏'
+          subtitle='转发前遮罩密钥、钱包与个人隐私并在响应时还原（配置不参与云同步）'
           trailing={
             <CommonSwitch
-              checked={Boolean(bundle?.sanitize)}
+              checked={Boolean(bundle?.privacyEnabled)}
               onChange={async next => {
-                setBundle(prev => (prev ? { ...prev, sanitize: next } : prev))
-                await saveCompatSwitch('sanitize', next).catch(() => {})
-                store.toast('已更新指纹清洗', 'success')
+                const prev = bundle
+                setBundle(cur => (cur ? { ...cur, privacyEnabled: next } : cur))
+                try {
+                  const res = await savePrivacyQuickSettings({
+                    enabled: next,
+                    revision: prev?.privacyRevision || undefined,
+                  })
+                  setBundle(cur =>
+                    cur
+                      ? {
+                          ...cur,
+                          privacyEnabled: res.enabled ?? next,
+                          privacyEphemeral: res.ephemeralPlaceholders ?? cur.privacyEphemeral,
+                          privacyRevision: res.revision ?? cur.privacyRevision,
+                        }
+                      : cur,
+                  )
+                  store.toast('已更新隐私脱敏', 'success')
+                } catch (err) {
+                  const latest = await fetchForwardingBundle().catch(() => prev)
+                  if (latest) setBundle(latest)
+                  store.toast(err instanceof Error ? err.message : '更新隐私脱敏失败', 'danger')
+                }
               }}
             />
           }
         />
+        {bundle?.privacyEnabled ? (
+          <ListItem
+            icon='shield'
+            title='每次请求随机隐藏占位符类型'
+            subtitle='隐私更强但会降低提示词缓存，且不支持引用上游历史会话'
+            trailing={
+              <CommonSwitch
+                checked={Boolean(bundle?.privacyEphemeral)}
+                onChange={async next => {
+                  const prev = bundle
+                  setBundle(cur => (cur ? { ...cur, privacyEphemeral: next } : cur))
+                  try {
+                    const res = await savePrivacyQuickSettings({
+                      ephemeralPlaceholders: next,
+                      revision: prev?.privacyRevision || undefined,
+                    })
+                    setBundle(cur =>
+                      cur
+                        ? {
+                            ...cur,
+                            privacyEphemeral: res.ephemeralPlaceholders ?? next,
+                            privacyRevision: res.revision ?? cur.privacyRevision,
+                          }
+                        : cur,
+                    )
+                    store.toast('已更新占位符策略', 'success')
+                  } catch (err) {
+                    const latest = await fetchForwardingBundle().catch(() => prev)
+                    if (latest) setBundle(latest)
+                    store.toast(err instanceof Error ? err.message : '更新占位符策略失败', 'danger')
+                  }
+                }}
+              />
+            }
+          />
+        ) : null}
         <ListItem
           icon='sliders'
           title='Developer 角色自动降级'
@@ -718,9 +883,15 @@ export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
             <CommonSwitch
               checked={Boolean(bundle?.developerRoleCompat)}
               onChange={async next => {
-                setBundle(prev => (prev ? { ...prev, developerRoleCompat: next } : prev))
-                await saveCompatSwitch('developer-role-compat', next).catch(() => {})
-                store.toast('已更新角色兼容', 'success')
+                const prev = bundle
+                setBundle(cur => (cur ? { ...cur, developerRoleCompat: next } : cur))
+                try {
+                  await saveCompatSwitch('developer-role-compat', next)
+                  store.toast('已更新角色兼容', 'success')
+                } catch (err) {
+                  setBundle(prev)
+                  store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
+                }
               }}
             />
           }
@@ -733,9 +904,15 @@ export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
             <CommonSwitch
               checked={Boolean(bundle?.corsEnabled)}
               onChange={async next => {
-                setBundle(prev => (prev ? { ...prev, corsEnabled: next } : prev))
-                await saveCompatSwitch('cors', next).catch(() => {})
-                store.toast('已更新 CORS 设置', 'success')
+                const prev = bundle
+                setBundle(cur => (cur ? { ...cur, corsEnabled: next } : cur))
+                try {
+                  await saveCompatSwitch('cors', next)
+                  store.toast('已更新 CORS 设置', 'success')
+                } catch (err) {
+                  setBundle(prev)
+                  store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
+                }
               }}
             />
           }

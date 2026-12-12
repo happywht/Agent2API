@@ -74,16 +74,28 @@ pub(super) fn prepare(
     provider: &str,
     account: Option<&Value>,
     degraded: bool,
-) -> super::payload::SendBody<'static> {
+) -> Result<super::payload::SendBody<'static>, GatewayError> {
     let mut body = native.routed(ctx.body);
     if ctx.compact_routed || ctx.title_routed {
         crate::server::core::compact_routing::parameters::clear_source_reasoning(&mut body);
     }
+    let requested = ctx.body.get("model").and_then(Value::as_str).unwrap_or("").trim();
+    let direct_or_group = ctx
+        .direct_model
+        .as_deref()
+        .or_else(|| account.and_then(crate::server::core::routing_groups::candidate_model));
+    let prompt_upstream_model = direct_or_group
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            crate::server::core::providers::catalog::effective_upstream_model(
+                requested, provider, account,
+            )
+        });
     let preserve_content = native.protocol == WireProtocol::Anthropic;
     if preserve_content || native.requires_native() {
         // 第一轮的内容同样会被后续签名绑定，不能等出现签名才停止改写。
         if !ctx.preserve_system_prompt
-            && ctx.prompt.for_provider(provider).mode != PromptMode::Passthrough
+            && ctx.prompt.for_provider(provider, &prompt_upstream_model).mode != PromptMode::Passthrough
             || ctx.sanitize.applies_to(provider)
             || ctx.image_compress.enabled
             || degraded
@@ -95,7 +107,7 @@ pub(super) fn prepare(
             });
         }
     } else {
-        let prompt = ctx.prompt.for_provider(provider);
+        let prompt = ctx.prompt.for_provider(provider, &prompt_upstream_model);
         if !ctx.preserve_system_prompt {
             apply_prompt(
                 &mut body,
@@ -136,6 +148,30 @@ pub(super) fn prepare(
             }
         }
     }
+    if ctx.privacy.applies_to(provider) {
+        match crate::server::core::privacy::mask_native_body(
+            &body,
+            native.protocol,
+            &ctx.privacy,
+            &ctx.privacy_vault,
+        ) {
+            crate::server::core::privacy::PrivacyBodyOutcome::Unchanged => {}
+            crate::server::core::privacy::PrivacyBodyOutcome::Warned { hits } => {
+                ctx.telemetry.note_privacy_hits(&hits);
+            }
+            crate::server::core::privacy::PrivacyBodyOutcome::Masked { body: masked, hits } => {
+                ctx.telemetry.note_privacy_hits(&hits);
+                if ctx.privacy.settings.reversible {
+                    ctx.telemetry.mark_privacy_reversible();
+                }
+                body = masked;
+            }
+            crate::server::core::privacy::PrivacyBodyOutcome::Blocked { message, hits } => {
+                ctx.telemetry.note_privacy_hits(&hits);
+                return Err(GatewayError::bad_request(message).with_code("privacy_blocked"));
+            }
+        }
+    }
     let requested = ctx.body.get("model").and_then(Value::as_str).unwrap_or("");
     let wire_model = ctx
         .direct_model
@@ -168,13 +204,28 @@ pub(super) fn prepare(
                     body[key] = limit.into();
                 }
             }
+            if native.protocol == WireProtocol::Gemini {
+                for cfg_key in ["generationConfig", "generation_config"] {
+                    if let Some(cfg) = body.get_mut(cfg_key).and_then(Value::as_object_mut) {
+                        for max_key in ["maxOutputTokens", "max_output_tokens"] {
+                            if cfg
+                                .get(max_key)
+                                .and_then(Value::as_u64)
+                                .is_some_and(|value| value > limit)
+                            {
+                                cfg.insert(max_key.to_string(), limit.into());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    super::payload::SendBody {
+    Ok(super::payload::SendBody {
         body: std::borrow::Cow::Owned(body),
         wire_model,
         wire_reasoning: None,
-    }
+    })
 }
 
 fn apply_prompt(
@@ -188,10 +239,45 @@ fn apply_prompt(
         return;
     }
     let append = mode == PromptMode::Append && !degraded;
+    if protocol == WireProtocol::Gemini {
+        let Some(object) = body.as_object_mut() else {
+            return;
+        };
+        let key = if object.contains_key("system_instruction")
+            && !object.contains_key("systemInstruction")
+        {
+            "system_instruction"
+        } else {
+            "systemInstruction"
+        };
+        if append {
+            match object.get_mut(key) {
+                Some(Value::Object(sys)) => {
+                    if let Some(parts) = sys.get_mut("parts").and_then(Value::as_array_mut) {
+                        parts.push(serde_json::json!({ "text": text }));
+                    } else {
+                        sys.insert("parts".to_string(), serde_json::json!([{ "text": text }]));
+                    }
+                }
+                _ => {
+                    object.insert(
+                        key.to_string(),
+                        serde_json::json!({ "parts": [{ "text": text }] }),
+                    );
+                }
+            }
+        } else {
+            object.insert(
+                key.to_string(),
+                serde_json::json!({ "parts": [{ "text": text }] }),
+            );
+        }
+        return;
+    }
     let key = match protocol {
         WireProtocol::Anthropic => "system",
         WireProtocol::Responses => "instructions",
-        WireProtocol::Chat => return,
+        WireProtocol::Chat | WireProtocol::Gemini => return,
     };
     let Some(object) = body.as_object_mut() else {
         return;

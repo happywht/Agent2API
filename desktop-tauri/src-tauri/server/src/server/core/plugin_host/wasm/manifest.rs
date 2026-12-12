@@ -21,6 +21,12 @@ pub const CAPABILITIES: &[&str] = &[
     "claim.doubao-tasks.v1", "http.managed-task.v1",
     "http.codearts-session.v1", "login.codearts.v1", "desktop.credentials.v1", "http.doubao-turn.v1",
     "crypto.deepseek-pow.v1", "crypto.monkeycode-cap.v1", "desktop.launch.v1", "resources.cookie-file.v1", "credential.kiro-external-refresh.v1",
+    "antigravity.acp.v1",
+];
+/// 已从主程序下线的旧能力名：旧版插件若仍声明这些能力，可明确引导用户更新插件。
+const RETIRED_CAPABILITIES: &[&str] = &[
+    "credentials.legacy-import.v1",
+    "credential.codearts-refresh.v1",
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -51,7 +57,14 @@ pub struct Manifest {
 
 pub const MIN_MEMORY_MIB: usize = 8;
 pub const DEFAULT_MEMORY_MIB: usize = 128;
+/// `wasm.json` 可以声明的内存上限；声明格式与合法范围不随运行期兜底变化。
 pub const MAX_MEMORY_MIB: usize = 256;
+/// 对话调用的保底运行内存：宿主兜底抬高，旧包不必改声明。
+pub const CONVERSATION_MEMORY_MIB: usize = 256;
+/// 单个实例运行内存的封顶：按入站体积放大后最多到这里。
+pub const PEAK_MEMORY_MIB: usize = 1024;
+/// 每字节入站消息为实例预留的内存倍数：输入副本、解析后的请求树与插件改写出的正文各占一份，另留余量给分配器。
+const MEMORY_PER_INPUT_BYTE: usize = 8;
 
 fn memory_default() -> usize { DEFAULT_MEMORY_MIB }
 fn concurrency_default() -> usize { 8 }
@@ -96,7 +109,10 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
     if spec.requires.len() > CAPABILITIES.len() { return Err("Wasm 能力声明过多".into()); }
     for capability in &spec.requires {
         if !CAPABILITIES.contains(&capability.as_str()) {
-            return Err(format!("当前网关不支持插件所需能力：{capability}"));
+            if RETIRED_CAPABILITIES.contains(&capability.as_str()) {
+                return Err(format!("当前插件版本过旧，所依赖的旧能力（{capability}）已下线，请更新插件到最新版本"));
+            }
+            return Err(format!("插件与当前软件版本不兼容（不支持能力 {capability}），请先更新插件或升级软件"));
         }
     }
     let requires = |name: &str| spec.requires.iter().any(|item| item == name);
@@ -107,6 +123,7 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
         ("http.codearts-session.v1", &["http.v1", "http.timeout.v1", "accounts.cas.v1", "chat.stream.v1"][..]),
         ("login.codearts.v1", &["login.forms.v1", "sessions.v1"][..]),
         ("desktop.launch.v1", &["accounts.cas.v1"][..]),
+        ("antigravity.acp.v1", &["accounts.cas.v1", "chat.stream.v1", "catalog.v1", "login.forms.v1"][..]),
         ("desktop.credentials.v1", &["accounts.cas.v1", "login.forms.v1", "native.helpers.v1"][..]),
         ("http.managed-task.v1", &["http.v1", "accounts.cas.v1", "chat.stream.v1", "request.context.v1"][..]),
         ("crypto.deepseek-pow.v1", &["http.v1", "http.timeout.v1", "accounts.cas.v1", "chat.stream.v1", "clock.v1"][..]),
@@ -126,17 +143,21 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
         ("verification.claim.v1", &["verification.account.v1"][..]),
         ("login.interaction.v1", &["login.forms.v1", "state.v1"][..]),
         ("login.sms.v1", &["login.forms.v1", "http.v1"][..]),
-        ("login.sms.alicom4.v1", &["login.sms.v1", "login.captcha.alicom4.v1"][..]),
+        ("login.sms.alicom4.v1", &["login.sms.v1"][..]),
         ("login.device.v1", &["login.sms.v1"][..]),
         ("login.captcha.geetest.v1", &["login.interaction.v1"][..]),
         ("login.captcha.alicom4.v1", &["login.interaction.v1"][..]),
         ("login.managed.v1", &["login.forms.v1", "state.v1"][..]),
         ("login.loopback.v1", &["login.managed.v1"][..]),
-        ("login.captcha.aliyun.v1", &["login.managed.v1"][..]),
     ] {
         if requires(capability) && dependencies.iter().any(|dependency| !requires(dependency)) {
             return Err(format!("Wasm 能力 {capability} 缺少依赖声明"));
         }
+    }
+    if requires("login.captcha.aliyun.v1")
+        && !(requires("login.managed.v1") || requires("login.interaction.v1") || requires("login.sms.v1"))
+    {
+        return Err("Wasm 能力 login.captcha.aliyun.v1 需要搭配托管登录、交互式登录或短信登录能力声明".into());
     }
     if (requires("http.codearts-session.v1") || requires("login.codearts.v1")) && manifest.providers[0].id.as_str() != "codearts" {
         return Err("CodeArts 会话和登录能力不能跨提供商使用".into());
@@ -146,9 +167,6 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
     }
     if requires("crypto.monkeycode-cap.v1") && !matches!(manifest.providers[0].id.as_str(), "monkeycode" | "monkeycode-intl") {
         return Err("MonkeyCode 官方计算验证不能跨提供商使用".into());
-    }
-    if requires("login.sms.alicom4.v1") && manifest.providers[0].id.as_str() != "codar" {
-        return Err("短信 Alicom4 人机验证能力不能跨提供商使用".into());
     }
     if requires("desktop.credentials.v1") && super::desktop_credentials::helper(manifest.providers[0].id.as_str())
         .is_none_or(|id| !spec.helpers.iter().any(|helper| helper == id)) {
@@ -181,11 +199,11 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
     if requires("credential.kiro-external-refresh.v1") && manifest.providers[0].id.as_str() != "kiro" {
         return Err("Kiro外部授权续期只能由对应插件使用".into());
     }
+    if requires("antigravity.acp.v1") && manifest.providers[0].id.as_str() != "antigravity" {
+        return Err("Antigravity 官方 ACP 通道能力不能跨提供商使用".into());
+    }
     if requires("resources.cookie-file.v1") && manifest.providers[0].id.as_str() != "kuku" {
         return Err("Cookie数据库文件解析只能由库库插件使用".into());
-    }
-    if requires("resources.inbound-images.v1") && manifest.providers[0].id.as_str() != "deepseek-web" {
-        return Err("入站图片资源能力仅适用于已接通的 DeepSeek 网页提供商".into());
     }
     if requires("login.desktop.chatglm.v1") && manifest.providers[0].id.as_str() != "chatglm" {
         return Err("本机 ChatGLM 凭据导入能力不能跨提供商使用".into());
@@ -215,7 +233,9 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
     }
     if let Some(declaration) = &spec.managed_login {
         declaration.validate(manifest.providers[0].id.as_str())?;
-        if !declaration.loopback_profiles.is_empty() && !requires("login.loopback.v1") {
+        if (!declaration.loopback_profiles.is_empty() || !declaration.custom_loopback_profiles.is_empty())
+            && !requires("login.loopback.v1")
+        {
             return Err("托管回调配置缺少 loopback 能力".into());
         }
     }
@@ -241,14 +261,8 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
     let origin_limit = if manifest.providers[0].id.as_str() == "kiro" { super::aws_oidc::ORIGINS.len() + 8 } else { 32 };
     if spec.origins.len() > origin_limit { return Err("Wasm 网络地址声明过多".into()); }
     for origin in &spec.origins {
-        let url = url::Url::parse(origin).map_err(|_| "Wasm 网络地址格式无效")?;
-        if url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty()
-            || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
-            || url.path() != "/" || url.origin().ascii_serialization() != *origin
-        {
-            return Err("Wasm 网络权限必须是明确的 HTTPS 来源，不允许通配符或路径".into());
-        }
-        if spec.account_origin.as_ref().is_some_and(|declaration| url.host_str().is_some_and(|host| declaration.contains_host(host))) {
+        super::origin_policy::validate_origin_entry(origin)?;
+        if spec.account_origin.as_ref().is_some_and(|declaration| super::origin_policy::overlaps_account_origin(origin, declaration)) {
             return Err("账号委托域名不能同时声明为静态网络来源，请使用受控账号来源入口".into());
         }
     }
@@ -270,9 +284,12 @@ impl Options {
     pub(crate) fn source_digest(&self) -> &[u8; 32] { &self.source_digest }
 
     /// 宿主兜底抬高单次运行内存上限，避免旧包因签名锁定无法修改而卡在 64 MiB。
-    pub(super) fn effective_memory_mib(&self, is_conversation: bool) -> usize {
-        let floor = if is_conversation { MAX_MEMORY_MIB } else { DEFAULT_MEMORY_MIB };
-        self.manifest.memory_mib.max(floor).min(MAX_MEMORY_MIB)
+    /// 再按入站体积放大：普通调用保底 128 MiB、对话调用保底 256 MiB，最大消息（128 MiB）给到 1 GiB；
+    /// 包自身声明得更高时仍以声明为准。上限只是封顶，实例仍按实际需要增长，小请求不会多占内存。
+    pub(super) fn effective_memory_mib(&self, is_conversation: bool, input_bytes: usize) -> usize {
+        let floor = if is_conversation { CONVERSATION_MEMORY_MIB } else { DEFAULT_MEMORY_MIB };
+        let scaled = input_bytes.saturating_mul(MEMORY_PER_INPUT_BYTE).div_ceil(1024 * 1024);
+        self.manifest.memory_mib.max(floor).max(scaled).min(PEAK_MEMORY_MIB)
     }
 
     pub fn allows(&self, capability: &str) -> bool {
@@ -280,15 +297,10 @@ impl Options {
     }
 
     pub fn check_url(&self, value: &str, websocket: bool) -> Result<(), proto::WireError> {
-        let mut url = url::Url::parse(value).map_err(|_| super::error("插件请求地址无效"))?;
-        if websocket && url.scheme() == "wss" {
-            url.set_scheme("https").map_err(|_| super::error("插件长连接地址无效"))?;
-        }
-        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
-            || url.fragment().is_some() || !self.manifest.origins.contains(&url.origin().ascii_serialization())
-        {
-            return Err(proto::WireError::with_code("插件请求地址未获网络授权", "forbidden"));
-        }
-        Ok(())
+        self.check_url_match(value, websocket).map(|_| ())
+    }
+
+    pub fn check_url_match(&self, value: &str, websocket: bool) -> Result<super::origin_policy::OriginMatch, proto::WireError> {
+        super::origin_policy::check_url(&self.manifest.origins, value, websocket)
     }
 }

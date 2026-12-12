@@ -19,8 +19,6 @@ pub mod model_config;
 pub mod native;
 pub mod paths;
 pub mod preview;
-pub mod quick_connect;
-mod quick_profiles;
 pub mod registry;
 pub mod resources;
 pub mod store;
@@ -31,29 +29,79 @@ mod yaml_editing;
 
 pub use registry::{find, ClientDef, ConfigFormat, CLIENTS};
 pub use types::{active_profile, Model, Profile};
+pub use validate::{GatewayContext, GatewayKeyRecord};
 
 use serde_json::{json, Value};
+
+pub fn local_gateway_context(port: u16) -> GatewayContext {
+    let current = crate::server::config::current();
+    let default_model = current.default_model();
+    let mut keys: Vec<GatewayKeyRecord> = crate::server::core::api_keys::entries_from(&current.raw())
+        .into_iter()
+        .filter(crate::server::core::api_keys::ApiKeyEntry::is_usable)
+        .map(|key| GatewayKeyRecord {
+            id: key.id,
+            name: key.name,
+            key: key.key,
+            allowed_models: key.allowed_models,
+            allowed_providers: key.allowed_providers,
+            allowed_accounts: key.allowed_accounts,
+            allowed_routing_groups: key.allowed_routing_groups,
+        })
+        .collect();
+    if let Some(env_key) = crate::server::config::parse::env_api_key_value() {
+        keys.push(GatewayKeyRecord {
+            id: "env".into(),
+            name: "环境变量 Key".into(),
+            key: env_key,
+            allowed_models: Vec::new(),
+            allowed_providers: Vec::new(),
+            allowed_accounts: Vec::new(),
+            allowed_routing_groups: Vec::new(),
+        });
+    }
+    GatewayContext {
+        base_url: format!("http://127.0.0.1:{port}"),
+        default_model: default_model.to_string(),
+        keys,
+        allow_remote_host: false,
+    }
+}
 
 pub fn snapshot(port: u16) -> Value {
     snapshot_with_options(port, false)
 }
 
 pub fn snapshot_with_options(port: u16, force_refresh: bool) -> Value {
+    let ctx = local_gateway_context(port);
+    snapshot_with_context(&ctx, store::Backend::Db(None), force_refresh)
+}
+
+pub fn snapshot_with_context(
+    ctx: &GatewayContext,
+    backend: store::Backend<'_>,
+    force_refresh: bool,
+) -> Value {
     if force_refresh {
         paths::invalidate_caches();
         dsh_installation::invalidate_cache();
     }
-    let gateway = format!("http://127.0.0.1:{port}");
-    let current = crate::server::config::current();
-    let default_model = current.default_model();
-    let mut keys = crate::server::core::api_keys::entries_from(&current.raw())
-        .into_iter().filter(crate::server::core::api_keys::ApiKeyEntry::is_usable)
-        .map(|key| json!({ "id": key.id, "name": key.name, "allowedModels": key.allowed_models, "allowedProviders": key.allowed_providers }))
+    let gateway = ctx.base_url.trim_end_matches('/');
+    let keys = ctx
+        .keys
+        .iter()
+        .map(|key| {
+            json!({
+                "id": key.id,
+                "name": key.name,
+                "allowedModels": key.allowed_models,
+                "allowedProviders": key.allowed_providers,
+                "allowedAccounts": key.allowed_accounts,
+                "allowedRoutingGroups": key.allowed_routing_groups,
+            })
+        })
         .collect::<Vec<_>>();
-    if crate::server::config::parse::env_api_key_value().is_some() {
-        keys.push(json!({ "id": "env", "name": "环境变量 Key", "allowedModels": [], "allowedProviders": [] }));
-    }
-    let saved = store::load_snapshot();
+    let saved = store::load_snapshot_with(backend);
     let preferences = paths::load_preferences();
     let binaries = paths::binary_index(!force_refresh);
     let backup_ids = backups::scan_directory().ok();
@@ -61,21 +109,22 @@ pub fn snapshot_with_options(port: u16, force_refresh: bool) -> Value {
         let handles = CLIENTS
             .iter()
             .map(|def| {
-                let gateway = gateway.as_str();
                 let saved = &saved;
                 let preferences = &preferences;
                 let binaries = &binaries;
                 let backup_ids = backup_ids.as_deref();
                 scope.spawn(move || {
-                    client_view_with(
-                        def,
-                        gateway,
-                        saved,
-                        preferences,
-                        binaries,
-                        backup_ids,
-                        force_refresh,
-                    )
+                    validate::with_gateway_context(ctx, || {
+                        client_view_with(
+                            def,
+                            gateway,
+                            saved,
+                            preferences,
+                            binaries,
+                            backup_ids,
+                            force_refresh,
+                        )
+                    })
                 })
             })
             .collect::<Vec<_>>();
@@ -93,7 +142,7 @@ pub fn snapshot_with_options(port: u16, force_refresh: bool) -> Value {
         "clients": clients,
         "gateway": {
             "baseUrl": gateway,
-            "defaultModel": default_model,
+            "defaultModel": ctx.default_model,
             "requiresKey": true,
             "keys": keys,
         },
@@ -142,7 +191,7 @@ fn client_view_with(
     };
     let writable = def.writable && !detection.unsupported && read_error.is_none();
     let (mut profiles, revision) = saved.as_ref().cloned().unwrap_or_default();
-    for profile in &mut profiles { model_config::normalize(def, profile); }
+    for profile in &mut profiles { model_config::normalize_at(def, Some(&detection.path), profile); }
     let applied = apply::applied_status_with_ids(def.id, &detection.path, backup_ids).unwrap_or_else(
         |error| json!({ "canUndo": false, "canDisconnect": false, "error": error }),
     );
@@ -157,7 +206,7 @@ fn client_view_with(
                 object.insert("inFile".into(), json!(in_file));
                 object.insert(
                     "validationError".into(),
-                    json!(validate::profile(def, profile).err()),
+                    json!(validate::profile_at(def, Some(&detection.path), profile).err()),
                 );
             }
             view
@@ -196,7 +245,6 @@ fn client_view_with(
     });
     view["modelFields"] = model_config::declared_fields(def, &detection.path);
     view["supportsEffort"] = json!(def.effort && !(def.id == "kimi-code" && paths::kimi_legacy(&detection.path)));
-    view["quickProfiles"] = json!(quick_profiles::profiles(def, &live, gateway).iter().map(Profile::view).collect::<Vec<_>>());
     view["configTargets"] = json!(detection.config_targets);
     view["configLayout"] = json!(if def.id == "dsh" { if dsh_paths::is_patch(&detection.path) { "profile" } else { "legacy" } } else { "" });
     view

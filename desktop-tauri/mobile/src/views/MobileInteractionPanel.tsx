@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { isAlicom4Config, safeLoginQrUrl } from '../../../ui-shared/plugin-captcha-frames'
+import { isAlicom4Config, isAliyunConfig, resolveLoginQrSrc } from '../../../ui-shared/plugin-captcha-frames'
 import {
   fetchLoginInteraction,
   submitDynamicCallback,
   submitLoginInteraction,
   type DynamicLoginStart,
   type GenericInteractionStep,
+  type ManagedInteractionStep,
 } from '../core/api'
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
+import { openExternalUrl } from '../core/servers'
 import { store } from '../core/store'
 import { CommonCard } from '../ui/components'
 import { PickerSheet, PickerTrigger } from '../ui/pickers'
-import { MobileAlicom4Captcha, MobileGeetestCaptcha } from './MobileCaptcha'
+import { MobileAlicom4Captcha, MobileAliyunCaptcha, MobileGeetestCaptcha } from './MobileCaptcha'
+import { MobileManagedStep } from './MobileManagedLogin'
 
 type Props = {
   flow: DynamicLoginStart
@@ -23,12 +26,13 @@ type Props = {
 
 export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel }: Props) {
   const stateToken = flow.state || flow.flow || ''
-  const [interaction, setInteraction] = useState<GenericInteractionStep | null>(null)
+  const [interaction, setInteraction] = useState<GenericInteractionStep | ManagedInteractionStep | null>(null)
   const [values, setValues] = useState<Record<string, string>>({})
   const [selectOpen, setSelectOpen] = useState('')
   const [captcha, setCaptcha] = useState<unknown>(null)
   const [captchaGeneration, setCaptchaGeneration] = useState(0)
   const [callbackText, setCallbackText] = useState('')
+  const [nextAuthUrl, setNextAuthUrl] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -77,6 +81,7 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
     setCaptcha(null)
     setError('')
     setCallbackText('')
+    setNextAuthUrl('')
     if (!stateToken) return () => { alive.current = false }
     void refresh()
     const timer = window.setInterval(() => void refresh(), 1500)
@@ -90,7 +95,7 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
   }, [stateToken, refresh])
 
   const handleSubmitStep = async () => {
-    if (!interaction || !stateToken || busy) return
+    if (!interaction || interaction.type === 'managed' || !stateToken || busy) return
     submitting.current = true
     readAbort.current?.abort()
     readAbort.current = null
@@ -125,7 +130,14 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
     onBusyChange(true)
     try {
       const res = await submitDynamicCallback(stateToken, callbackText.trim())
-      if (res.accountId || res.accepted) {
+      if (res.retryable === true) {
+        store.toast(res.hint ? t(res.hint) : t('回调未被接受，请重新复制本次登录的完整回调地址'), 'danger')
+        setCallbackText('')
+      } else if (typeof res.nextUrl === 'string' && res.nextUrl.startsWith('https://')) {
+        setNextAuthUrl(res.nextUrl)
+        setCallbackText('')
+        store.toast(t('还需继续授权，请打开下一步授权页，完成后回填新的完整回调地址。'), 'info')
+      } else if (res.accountId || res.accepted) {
         store.toast(t('回调已提交，正在完成验证…'), 'success')
         setCallbackText('')
       }
@@ -137,9 +149,13 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
     }
   }
 
-  const authLink = flow.authUrl || flow.url || ''
-  const showManualCallback = Boolean(authLink || flow.manualCallback)
-  const qrSrc = interaction?.qr ? safeLoginQrUrl(interaction.qr.url) : ''
+  const isManaged = interaction?.type === 'managed'
+  const genericInteraction = interaction && interaction.type !== 'managed' ? interaction : null
+  const authLink = nextAuthUrl || flow.authUrl || flow.url || ''
+  const showManualCallback = Boolean(!isManaged && (authLink || flow.manualCallback))
+  const codeInput = flow.callbackInput === 'code'
+  const qrSrc = genericInteraction?.qr ? resolveLoginQrSrc(genericInteraction.qr) : ''
+  const needsSubmit = Boolean(genericInteraction && (!genericInteraction.qr || genericInteraction.fields.length > 0 || genericInteraction.captcha))
 
   return (
     <CommonCard>
@@ -152,11 +168,18 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
         </button>
       </div>
 
-      {interaction ? (
+      {isManaged && interaction ? (
+        <MobileManagedStep
+          step={interaction}
+          stateToken={stateToken}
+          onBusyChange={onBusyChange}
+          onRefresh={refresh}
+        />
+      ) : genericInteraction ? (
         <>
-          {interaction.message ? (
+          {genericInteraction.message ? (
             <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)', lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
-              {interaction.message}
+              {genericInteraction.message}
             </div>
           ) : null}
 
@@ -164,14 +187,14 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
             <div style={{ display: 'flex', justifyContent: 'center', padding: '8px 0' }}>
               <img
                 src={qrSrc}
-                alt={interaction.title}
+                alt={genericInteraction.title}
                 referrerPolicy='no-referrer'
                 style={{ width: 216, height: 216, borderRadius: 12, background: '#fff', objectFit: 'contain', padding: 6 }}
               />
             </div>
           ) : null}
 
-          {interaction.fields.map(field => {
+          {genericInteraction.fields.map(field => {
             const val = values[field.key] || ''
             const pickedLabel = field.options.find(opt => opt.value === val)?.label || t('请选择')
             return (
@@ -215,18 +238,25 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
             )
           })}
 
-          {interaction.captcha ? (
-            isAlicom4Config(interaction.captcha) ? (
+          {genericInteraction.captcha ? (
+            isAliyunConfig(genericInteraction.captcha) ? (
+              <MobileAliyunCaptcha
+                key={`${genericInteraction.id}:${captchaGeneration}`}
+                config={genericInteraction.captcha}
+                disabled={busy}
+                onChange={setCaptcha}
+              />
+            ) : isAlicom4Config(genericInteraction.captcha) ? (
               <MobileAlicom4Captcha
-                key={`${interaction.id}:${captchaGeneration}`}
-                config={interaction.captcha}
+                key={`${genericInteraction.id}:${captchaGeneration}`}
+                config={genericInteraction.captcha}
                 disabled={busy}
                 onChange={setCaptcha}
               />
             ) : (
               <MobileGeetestCaptcha
-                key={`${interaction.id}:${interaction.captcha.challenge}:${captchaGeneration}`}
-                config={interaction.captcha}
+                key={`${genericInteraction.id}:${genericInteraction.captcha.challenge}:${captchaGeneration}`}
+                config={genericInteraction.captcha}
                 disabled={busy}
                 onChange={setCaptcha}
               />
@@ -235,12 +265,12 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
 
           {error ? <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>{error}</div> : null}
 
-          {!interaction.qr ? (
+          {needsSubmit ? (
             <button
               type='button'
               className='fc-btn is-primary'
               style={{ width: '100%' }}
-              disabled={busy || Boolean(interaction.captcha && !captcha)}
+              disabled={busy || Boolean(genericInteraction.captcha && !captcha)}
               onClick={() => void handleSubmitStep()}
             >
               {t('继续')}
@@ -256,37 +286,48 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
           ) : null}
 
           {authLink ? (
-            <div
-              className='fc-inner-block'
-              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
-            >
-              <div
-                className='fc-mono'
-                style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-              >
-                {authLink}
+            <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <input
+                type='text'
+                readOnly
+                value={authLink}
+                className='fc-input fc-mono'
+                aria-label={t('授权链接')}
+                style={{ fontSize: 12, whiteSpace: 'nowrap', overflowX: 'auto' }}
+                onFocus={event => event.currentTarget.select()}
+              />
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type='button'
+                  className='fc-btn is-tonal is-sm is-pill'
+                  onClick={() => void openExternalUrl(authLink)}
+                >
+                  {t('打开浏览器')}
+                </button>
+                <button
+                  type='button'
+                  className='fc-btn is-primary is-sm is-pill'
+                  onClick={async () => {
+                    await copyText(authLink)
+                    store.toast(t('已复制授权链接'), 'success')
+                  }}
+                >
+                  {t('复制链接')}
+                </button>
               </div>
-              <button
-                type='button'
-                className='fc-btn is-tonal is-sm is-pill'
-                onClick={async () => {
-                  await copyText(authLink)
-                  store.toast(t('已复制授权链接'), 'success')
-                }}
-              >
-                {t('复制链接')}
-              </button>
             </div>
           ) : null}
 
           {showManualCallback ? (
             <>
               <input
-                type='text'
+                type={codeInput ? 'password' : 'text'}
                 className='fc-input'
                 value={callbackText}
                 onChange={e => setCallbackText(e.currentTarget.value)}
-                placeholder={t('粘贴授权完成后的回调链接或验证码…')}
+                placeholder={codeInput
+                  ? t('粘贴页面显示的授权码或令牌…')
+                  : t('粘贴授权完成后的回调链接或验证码…')}
               />
               <button
                 type='button'
@@ -295,7 +336,7 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
                 disabled={!callbackText.trim() || busy}
                 onClick={() => void handleSubmitCallback()}
               >
-                {t('提交回调完成登录')}
+                {codeInput ? t('提交授权码完成登录') : t('提交回调完成登录')}
               </button>
             </>
           ) : (

@@ -23,6 +23,7 @@ pub(super) fn validate_identity(options: &super::manifest::Options, account: &Va
 
 pub(super) fn login_cleanup(shared: &Shared, flow: &str) {
     if flow.is_empty() { return; }
+    super::antigravity_acp::cancel_login_sync(flow);
     shared.interactions.remove(flow);
     shared.login_state.lock().unwrap_or_else(|error| error.into_inner())
         .remove_namespace(&format!("{}:{flow}", shared.options.provider));
@@ -159,7 +160,17 @@ impl Host {
     }
 
     pub(crate) async fn call_wasm(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, proto::WireError> {
-        self.call_wasm_inner(method, params, timeout, None).await
+        self.call_wasm_inner(method, params, timeout, None, None).await
+    }
+
+    pub(crate) async fn call_wasm_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Value, proto::WireError> {
+        self.call_wasm_inner(method, params, timeout, None, cancel).await
     }
 
     pub(in crate::server::core::plugin_host) async fn call_wasm_doubao_rewards(self: &Arc<Self>,
@@ -246,11 +257,18 @@ impl Host {
         call.validate(provider).map_err(sms_error)?;
         call.validate_action(action, &payload).map_err(sms_error)?;
         let params = json!({ "provider": provider, "account": "", "action": action, "payload": payload });
-        self.call_wasm_inner("admin.action", params, timeout, Some(call)).await
+        self.call_wasm_inner("admin.action", params, timeout, Some(call), None).await
     }
 
     async fn call_wasm_inner(&self, method: &str, mut params: Value, timeout: Duration,
-        sms: Option<&crate::server::core::login::sms::Call>) -> Result<Value, proto::WireError> {
+        sms: Option<&crate::server::core::login::sms::Call>,
+        cancel: Option<&tokio_util::sync::CancellationToken>) -> Result<Value, proto::WireError> {
+        if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err(proto::WireError::with_code(
+                if method.starts_with("login.") { "登录已取消" } else { "Wasm 调用已取消" },
+                proto::WireError::ABORTED,
+            ));
+        }
         if matches!(method, super::desktop_launch::declaration::CHECK | super::desktop_launch::declaration::PREPARE) {
             return Err(proto::WireError::with_code("本机启动必须由原桌面确认入口发起", "forbidden"));
         }
@@ -306,7 +324,8 @@ impl Host {
             flow: params["flow"].as_str().unwrap_or("").to_string() });
         let _cleanup = cleanup;
         if method == "login.start" && (runtime.shared.options.allows("login.interaction.v1")
-            || runtime.shared.options.allows("login.callback.v1")) {
+            || runtime.shared.options.allows("login.callback.v1")
+            || runtime.shared.options.allows(super::antigravity_acp::CAPABILITY)) {
             let mut nonce = [0u8; 32];
             getrandom::getrandom(&mut nonce).map_err(|_| super::error("无法生成安全的登录流程标识"))?;
             params["flow"] = json!(format!("login_{}", nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>()));
@@ -357,8 +376,8 @@ impl Host {
                 return Err(sms_error(error));
             }
             result?
-        } else if let Some(owner) = claim_owner { runtime.invoke_claim(method, params, timeout, owner).await? }
-        else { runtime.invoke(method, params, timeout, None).await? };
+        } else if let Some(owner) = claim_owner { runtime.invoke_claim_with_cancel(method, params, timeout, owner, cancel.cloned()).await? }
+        else { runtime.invoke_with_cancel(method, params, timeout, None, cancel.cloned()).await? };
         let result = unwrap_reply(reply)?;
         let sms_captcha = sms_action && result["status"] == "captcha";
         let _sms_completed = (sms_verify && !sms_captcha).then(|| LoginCleanup { shared: runtime.shared.clone(),
@@ -369,10 +388,15 @@ impl Host {
             return Err(proto::WireError::with_code("插件未声明人机验证能力", "forbidden"));
         }
         if sms_captcha && result["challenge"]["type"] == "alicom4"
-            && (runtime.shared.options.provider != "codar"
-                || !runtime.shared.options.allows("login.sms.alicom4.v1"))
+            && !(runtime.shared.options.allows("login.sms.alicom4.v1")
+                || runtime.shared.options.allows("login.captcha.alicom4.v1"))
         {
             return Err(proto::WireError::with_code("插件未声明人机验证能力", "forbidden"));
+        }
+        if sms_captcha && result["challenge"]["type"] == "aliyun"
+            && !runtime.shared.options.allows("login.captcha.aliyun.v1")
+        {
+            return Err(proto::WireError::with_code("插件未声明阿里云人机验证能力", "forbidden"));
         }
         if sms_captcha && result["challenge"]["type"] == "external" {
             runtime.shared.options.check_url(result["challenge"]["url"].as_str().unwrap_or(""), false)?;
@@ -383,7 +407,9 @@ impl Host {
         }
         if let Some(submitted) = submitted { runtime.shared.interactions.accepted(&flow, &submitted); }
         if method == "login.start" {
-            if (runtime.shared.options.allows("login.interaction.v1") || runtime.shared.options.allows("login.callback.v1"))
+            if (runtime.shared.options.allows("login.interaction.v1")
+                || runtime.shared.options.allows("login.callback.v1")
+                || runtime.shared.options.allows(super::antigravity_acp::CAPABILITY))
                 && result["flow"].as_str() != Some(flow.as_str()) {
                 return Err(super::error("交互式登录必须使用主程序分配的流程标识"));
             }
@@ -393,6 +419,7 @@ impl Host {
             let now = crate::server::logging::now_ms();
             let mut proxies = runtime.shared.login_proxies.lock().map_err(|_| super::error("登录会话不可用"))?;
             for expired in proxies.iter().filter(|(_, (until, _, _))| *until <= now).map(|(flow, _)| flow.clone()).collect::<Vec<_>>() {
+                super::antigravity_acp::cancel_login_sync(&expired);
                 runtime.shared.interactions.remove(&expired);
                 if let Ok(mut state) = runtime.shared.login_state.lock() {
                     state.remove_namespace(&format!("{}:{}", runtime.shared.options.provider, expired));

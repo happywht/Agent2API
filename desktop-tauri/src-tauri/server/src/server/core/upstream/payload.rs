@@ -77,6 +77,7 @@ pub(super) struct ProviderContext<'a> {
     pub native: Option<&'a crate::server::core::protocol::native::NativeRequest>,
     pub routing: super::route_context::RequestRouting,
     pub error_policy: Arc<crate::server::config::error_policy::ErrorPolicySnapshot>,
+    pub parallel_policy: Arc<crate::server::config::parallel_policy::ParallelPolicySnapshot>,
     pub vision: Option<Arc<super::vision_compat::RequestVision>>,
     pub direct_provider: Option<String>,
     pub direct_model: Option<String>,
@@ -86,12 +87,19 @@ pub(super) struct ProviderContext<'a> {
     /// 客户端是否要流式（决定成功后的形态：SSE 透传 or 聚合）
     pub stream: bool,
     pub images: Option<crate::server::core::providers::images::ImageOperation>,
+    pub embeddings: bool,
+    pub rerank: bool,
+    pub decision: Option<crate::server::core::protocol::decisions::DecisionProtocol>,
     /// 客户端入站请求头（适配器契约的一部分；本期实现不读）
     pub client_headers: &'a HeaderMap,
     /// usage / 尝试次数旁路槽
     pub telemetry: &'a Arc<RequestTelemetry>,
     /// 开关、词表与提供商范围必须共用一次请求快照，避免重试中途改变请求内容。
     pub sanitize: &'a crate::server::config::SanitizeSettings,
+    /// 本次请求的隐私脱敏配置快照（按请求锁定，与 `sanitize` 同口径）。
+    pub privacy: Arc<crate::server::core::privacy::CompiledPrivacySettings>,
+    /// 本次请求的隐私脱敏内存映射库（稳定模式借用全局实例，单次随机模式持有请求级独立实例）。
+    pub privacy_vault: crate::server::core::privacy::RequestVault,
     /// 本次请求的**开发者角色兼容**开关快照（请求开始时取一次，与
     /// `sanitize` 同一取舍：同一次请求内各家的判定必须一致）。
     ///
@@ -138,9 +146,8 @@ pub(super) struct ProviderContext<'a> {
     /// [`super::ForwardRequest::ignore_model_gate`]）。候选链改从 `key_scope`
     /// 白名单取 —— 它是唯一的候选来源，两处读的是同一份事实。
     pub ignore_model_gate: bool,
-    /// 单次请求的出网代理临时覆盖（模型测试专用；`None` = 跟随账号配置，
-    /// `Some(None)` = 强制直连，`Some(Some(proxy))` = 强制走指定节点）。
-    pub proxy_override: Option<&'a Option<crate::server::core::proxies::ResolvedProxy>>,
+    /// 单次请求的出网代理临时覆盖（模型测试专用；`None` = 跟随账号配置）。
+    pub proxy_override: Option<&'a super::ProxyOverride>,
 }
 
 /// 某一家 provider 实际要发送的请求体（**每次转发前**决定，不做跨家复用），
@@ -201,8 +208,8 @@ pub(super) async fn send_body<'a>(
     provider_id: &str,
     account: Option<&Value>,
     degraded: bool,
-) -> SendBody<'a> {
-    if ctx.images.is_some() {
+) -> Result<SendBody<'a>, crate::server::errors::GatewayError> {
+    if ctx.images.is_some() || ctx.embeddings || ctx.rerank || ctx.decision.is_some() {
         let requested = ctx.body.get("model").and_then(Value::as_str).unwrap_or("");
         let wire = crate::server::core::providers::catalog::wire_target_for_provider(
             requested, provider_id, account,
@@ -211,8 +218,46 @@ pub(super) async fn send_body<'a>(
         rewrite_model(&mut body, requested, &wire.model, provider_id);
         ctx.telemetry.note_upstream_model(&wire.model);
         ctx.telemetry.note_upstream_reasoning(None);
-        return SendBody { body, wire_model: wire.model, wire_reasoning: None };
+        return Ok(SendBody { body, wire_model: wire.model, wire_reasoning: None });
     }
+    // 提前解析该家要收的上游目标（同源，供系统提示词层的「上游模型」条件与后文模型改写共用）。
+    let requested = ctx
+        .body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let candidate = account.and_then(crate::server::core::routing_groups::candidate_model);
+    let direct = ctx.direct_model.as_deref().or(candidate);
+    let wire = (!requested.is_empty()).then(|| {
+        if let Some(model) = ctx.direct_model.as_deref() {
+            crate::server::core::providers::catalog::WireTarget {
+                model: model.to_string(),
+                reasoning: None,
+            }
+        } else if let Some(model) = candidate {
+            crate::server::core::providers::catalog::direct_wire_target_for_provider(
+                model,
+                provider_id,
+            )
+        } else {
+            crate::server::core::providers::catalog::wire_target_for_provider(
+                &requested,
+                provider_id,
+                account,
+            )
+        }
+    });
+    let prompt_upstream_model = if let Some(model) = direct {
+        model.to_string()
+    } else if requested.is_empty() {
+        String::new()
+    } else if crate::server::core::custom_providers::is_custom_provider_id(provider_id) {
+        crate::server::core::providers::custom::forward::cooldown_model(provider_id, &requested)
+    } else {
+        wire.as_ref().map(|target| target.model.clone()).unwrap_or_default()
+    };
     // ── ⓪ 角色归一层（开发者角色兼容开关）───────────────────────────
     // 在所有改写**之前**：先把 developer 角色归一成 system，后面各层（提示词、
     // 脱敏、各适配器）看到的就是统一形态 —— 适配器自己的 developer→system 映射
@@ -237,20 +282,19 @@ pub(super) async fn send_body<'a>(
     // 就没人过一遍了。
     //
     // 取**哪一份**是按家的（逐家覆盖见 `config::KEY_PROMPT_PROVIDERS`）：本函数
-    // 正是「某一家即将发送之前」那一刻，`provider_id` 就在手上，所以分派不需要
-    // 新的时机，只是把「哪一份」从全局换成这家自己的那一份。
+    // 正是「某一家即将发送之前」那一刻，`provider_id` 与映射后的上游模型名都已在手上。
     //
     // `degraded` = 本请求是否已进入降级（请求开始时状态机已生效，或本次撞了
     // 内容拦截后由转发层置位）：降级期用最小中性提示词（`custom` 模式除外，
     // 见 `PromptChoice::text_for`）。
-    let prompt = ctx.prompt.for_provider(provider_id);
+    let prompt = ctx.prompt.for_provider(provider_id, &prompt_upstream_model);
     let processed = if ctx.preserve_system_prompt { None } else { prompt.apply(role_base.as_ref(), degraded) };
     let after_prompt = match processed {
         Some(next) => {
             logging::verbose(
                 "[Upstream]",
                 &format!(
-                    "系统提示词层：{}（{}）provider={} messages {} → {}",
+                    "系统提示词层：{}（{}）provider={} upstream={} messages {} → {}",
                     prompt.mode.label(),
                     if degraded && prompt.mode.degradable() {
                         "降级期：中性提示词"
@@ -258,6 +302,7 @@ pub(super) async fn send_body<'a>(
                         prompt.source.label()
                     },
                     provider_id,
+                    if prompt_upstream_model.is_empty() { "-" } else { &prompt_upstream_model },
                     message_count(ctx.body),
                     message_count(&next),
                 ),
@@ -266,7 +311,7 @@ pub(super) async fn send_body<'a>(
         }
         None => role_base,
     };
-    // ── ② 指纹脱敏层（核心规则见 `core::sanitize`）─────────────────────
+    // ── ② 关键词替换层（核心规则见 `core::sanitize`）─────────────────────
     let body = if ctx.sanitize.applies_to(provider_id) {
         match crate::server::core::sanitize::sanitize_body(after_prompt.as_ref(), &ctx.sanitize.rules) {
             Some((scrubbed, hits)) => {
@@ -279,6 +324,34 @@ pub(super) async fn send_body<'a>(
         }
     } else {
         after_prompt
+    };
+    // ── ②.5 隐私脱敏层（核心规则见 `core::privacy`）─────────────────────
+    let body = if ctx.privacy.applies_to(provider_id) {
+        match crate::server::core::privacy::mask_chat_body(
+            body.as_ref(),
+            &ctx.privacy,
+            &ctx.privacy_vault,
+        ) {
+            crate::server::core::privacy::PrivacyBodyOutcome::Unchanged => body,
+            crate::server::core::privacy::PrivacyBodyOutcome::Warned { hits } => {
+                ctx.telemetry.note_privacy_hits(&hits);
+                body
+            }
+            crate::server::core::privacy::PrivacyBodyOutcome::Masked { body: masked, hits } => {
+                ctx.telemetry.note_privacy_hits(&hits);
+                if ctx.privacy.settings.reversible {
+                    ctx.telemetry.mark_privacy_reversible();
+                }
+                Cow::Owned(masked)
+            }
+            crate::server::core::privacy::PrivacyBodyOutcome::Blocked { message, hits } => {
+                ctx.telemetry.note_privacy_hits(&hits);
+                return Err(crate::server::errors::GatewayError::bad_request(message)
+                    .with_code("privacy_blocked"));
+            }
+        }
+    } else {
+        body
     };
     // ── ③ 会话图片压缩层（仅对话链路）─────────────────────────────────
     // 把内嵌 base64 大图缩到长边上限并重编码（参数与开关见
@@ -346,22 +419,12 @@ pub(super) async fn send_body<'a>(
             None => body,
         }
     };
-    let requested = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if requested.is_empty() {
+    let Some(wire) = wire else {
         // 没有 model 字段：不改写，也没有可用的冷却键（空串，与改造前一致）
         ctx.telemetry.note_upstream_reasoning(None);
-        return SendBody { body, wire_model: requested, wire_reasoning: None };
-    }
-    // 一次解析出两个属性：该家要收的名字 + 跟着那条映射走的思考等级
-    // （同源，见模块头「思考等级绑定为什么也在这一步」）
-    let direct = ctx.direct_model.as_deref().or_else(|| account.and_then(crate::server::core::routing_groups::candidate_model));
-    let wire = direct.map(|model| crate::server::core::providers::catalog::WireTarget { model: model.to_string(), reasoning: None })
-        .unwrap_or_else(|| crate::server::core::providers::catalog::wire_target_for_provider(&requested, provider_id, account));
+        return Ok(SendBody { body, wire_model: requested, wire_reasoning: None });
+    };
+    // 复用前文一次解析出的该家真名与思考等级（同源，见模块头）
     ctx.telemetry.note_upstream_model(&wire.model);
     rewrite_model(&mut body, &requested, &wire.model, provider_id);
     if ctx.compact_routed {
@@ -378,7 +441,7 @@ pub(super) async fn send_body<'a>(
     // 未注入时读取原有客户端参数；绑定成功时以覆盖后的等级为准。
     let upstream_reasoning = injected.or_else(|| outbound_reasoning_of(provider_id, &body));
     ctx.telemetry.note_upstream_reasoning(upstream_reasoning.clone());
-    SendBody { body, wire_model: wire.model, wire_reasoning: upstream_reasoning }
+    Ok(SendBody { body, wire_model: wire.model, wire_reasoning: upstream_reasoning })
 }
 
 /// 承载家的 [`ProviderAdapter::outbound_reasoning`]（读发送体里随行的等级）。

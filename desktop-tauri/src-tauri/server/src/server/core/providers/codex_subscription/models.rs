@@ -409,7 +409,7 @@ async fn refresh_one(
         let snapshot = account::snapshot(store, &snapshot.id)?;
         let headers = http::account_headers(&snapshot.tokens.access, &snapshot.tokens.account_id);
         let request = http::with_headers(
-            http::client(snapshot.proxy.as_ref())?
+            http::client(snapshot.proxy.as_ref(), snapshot.system_proxy)?
                 .get(format!("{}/models", http::BASE))
                 .query(&[("client_version", http::version())]),
             &headers,
@@ -472,6 +472,24 @@ async fn refresh_one(
     drop(state);
     super::super::catalog::invalidate();
     Ok(Some(count))
+}
+
+#[cfg(test)]
+pub(super) fn seed_for_test(identity: &str, models: Vec<Value>) {
+    let mut state = cache().write().unwrap_or_else(|error| error.into_inner());
+    state.accounts.insert(
+        identity.to_string(),
+        AccountCatalog {
+            models,
+            fetched_at: logging::now_ms(),
+        },
+    );
+}
+
+#[cfg(test)]
+pub(super) fn clear_for_test(identity: &str) {
+    let mut state = cache().write().unwrap_or_else(|error| error.into_inner());
+    state.accounts.remove(identity);
 }
 
 #[cfg(test)]

@@ -19,6 +19,14 @@ impl RpcAdapter {
         let host = execution.host.clone();
         let options = host.options.wasm.as_ref().ok_or_else(|| GatewayError::with_status(501, "非 Wasm 图片通道"))?;
         if !options.allows("images.v1") { return Err(GatewayError::with_status(501, "插件未声明标准图片能力")); }
+        telemetry.note_upstream_protocol(match self.id {
+            "antigravity" => "gemini",
+            "doubaowork" => "proprietary",
+            _ => match operation {
+                ImageOperation::Generate => "images_generations",
+                ImageOperation::Edit => "images_edits",
+            },
+        });
         host.ensure().await.map_err(|message| GatewayError::with_status(503, message))?;
         let mut params = json!({ "provider": self.id, "account": account, "body": body,
             "headers": headers_json(headers), "proxy": proxy.map(wire_proxy).transpose()?.unwrap_or(Value::Null),
@@ -48,8 +56,12 @@ impl RpcAdapter {
             Err(error) => {
                 let mut failure = rpc_error(self.id, error, operation.method());
                 if failure.status_code >= 500 {
-                    failure.code = Some("image_output_uncertain".into());
-                    telemetry.note_attempt_notice("生图结果尚未确认，未自动重发，以免重复消耗额度");
+                    if failure.code.as_deref() == Some("image_download_failed") {
+                        telemetry.note_attempt_notice("上游已返回生图结果，但下载图片失败，未自动重发以免重复扣费");
+                    } else {
+                        failure.code = Some("image_output_uncertain".into());
+                        telemetry.note_attempt_notice("生图结果尚未确认，未自动重发，以免重复消耗额度");
+                    }
                 }
                 return Err(failure);
             }

@@ -66,6 +66,9 @@ use rusqlite::Connection;
 #[path = "schema_tests.rs"]
 mod tests;
 
+#[path = "schema_local_direct_v36.rs"]
+mod local_direct_v36;
+
 /// `kv` 表里**不属于网关配置**的固定键名（模块头「两类键名绝不能相撞」讲的
 /// 就是它与配置顶层键的关系）。
 ///
@@ -211,6 +214,13 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 上游客户端版本号的持久化缓存、同步排期与手动冷却（core::upstream_versions）。
     // 属于本机同步状态而非配置项；不进云同步，也不能在修改普通配置时被误删。
     "upstreamVersionCache",
+    // 脚本插件包与提供商标识的跨机映射（core::plugin_host::script::identities），随云同步迁移。
+    "scriptPluginIdentities",
+    // 本机直连 Agent 采集配置与目录列表（core::local_direct），属于本机配置，不随网关配置保存被清空。
+    "localDirectAgents",
+    // 账号预热配置与排期冷却状态（core::account_warmup），不随普通网关配置保存被清空。
+    "accountWarmup",
+    "accountWarmupState",
 ];
 
 /// 这个键是否属于「其它零散状态」（即不归网关配置管）。
@@ -359,7 +369,46 @@ pub fn is_reserved(key: &str) -> bool {
 /// 请求日志新增「积分」列读它。与 token 四列刻意不同：这一列**可空 REAL** ——
 /// `NULL` = 这一家没上报（旧行 / 不提供该读数），0 = 确实零消耗；用 0 兜底会
 /// 把「没读到」画成「花了 0 积分」，比缺一列更难排查。
-pub const SCHEMA_VERSION: i64 = 32;
+///
+/// ── 版本 40：补齐报表覆盖索引 ────────────────────────────────
+/// 趋势查询读取完成状态、错误与输出 Token，来源筛选还需要 `origin`。
+/// 重建 v15 的索引以覆盖这些列，避免在共享连接锁内逐行读取请求明细。
+///
+/// ── 版本 41：补齐签到记录 / 请求日志 / Key 用量复合与覆盖索引 ──
+/// 移除 `checkin_records` 已冗余的单列索引并补齐按提供商/结果/来源的时间倒序索引；
+/// 补齐 `requests(provider, ts DESC, row_id DESC)`；升级 `api_key_usage_events`
+/// 索引以覆盖 `tokens` / `requests`，消除批量汇总回表。
+///
+/// ── 版本 42：定时任务插件表增加结构化安装来源（`source_info_json`）──
+/// 见 `schema_task_plugins_source.sql`：用于社区/自定义源/GitHub 来源的防串源
+/// 校验与同源更新匹配；旧行默认为空字符串，回退推导自 `source` / `signed`。
+///
+/// ── 版本 43：百万级「日志」与「请求日志」索引与 `routine` 列下推 ──
+/// 见 `schema_v43_million_logs_indexes.sql` 与 `v43_upgrade_logs_and_indexes`：
+///   · `logs` 增加 `routine` 整型列（0/1），存量日志按 `prepare_entry` 一次归档
+///     兼容分类 / 级别 / `routine`，避免运行时全表读取反序列化与反复改判；
+///   · `logs` 增加 `(level, category, routine)` 覆盖统计索引与 `important` 局部索引；
+///   · `requests` 对齐 `(ts DESC, row_id DESC)`、`idx_requests_status` 缩为 `status=0` 局部索引，
+///     并补齐 `model` / `upstream_model` / 成功 / 失败 / 非流式 / 重试 / 敏感词 / 隐私局部索引。
+///
+/// ── 版本 44：请求日志新增 `decode_status` 列 ──────────────────
+/// 区分精准测速（`exact`）、参考估算（`estimated`）与具体未测速原因（`non_stream` /
+/// `too_short` / `upstream_burst` / `hidden_reasoning` / `no_data`），消除前端统一
+/// 报错感提示；旧行默认空串沿用既有兜底逻辑。
+///
+/// ── 版本 45：本机直连索引补齐远端客户端设备标识 ──────────────
+/// 为 `local_direct_refs` 增加 `device_id` 与 `device_name` 列（空串表示服务端
+/// 本机采集，非空表示某台桌面客户端电脑上报），用于多台电脑接入同一远端服务器
+/// 时的去重隔离、按设备统计与原电脑按需预览对话原文。
+/// ── 版本 46：请求日志记录上下游 request id ────────────────────
+/// `requests` 增加 `downstream_request_id` 与 `upstream_request_id` 两列：前者来自
+/// 客户端请求头（x-request-id / cf-ray），后者来自上游响应头；都保留来源头名，
+/// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
+/// ── 版本 48：报表 24 小时趋势覆盖索引补齐测速列 ──────────────
+/// 近 24 小时趋势新增「输出速度（tok/s）」折线，重建 `idx_requests_summary` 覆盖
+/// `is_stream` / `decode_tokens` / `decode_ms` / `decode_status` / `duration_ms` /
+/// `first_response_ms`，保持纯索引扫描、避免在共享连接锁内逐行回表。
+pub const SCHEMA_VERSION: i64 = 48;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1102,8 +1151,226 @@ fn apply_version(
         30 => conn.execute_batch(include_str!("schema_usage_diagnostics.sql")),
         31 => conn.execute_batch(include_str!("schema_checkin_records_index.sql")),
         32 => conn.execute_batch(include_str!("schema_model_pricing.sql")),
+        33 => conn.execute_batch(include_str!("schema_task_plugins.sql")),
+        34 => conn.execute_batch(include_str!("schema_privacy_redaction.sql")),
+        35 => conn.execute_batch(include_str!("schema_local_direct.sql")),
+        36 => local_direct_v36::migrate_local_direct_antigravity(conn),
+        37 => conn.execute_batch(include_str!("schema_request_protocol.sql")),
+        38 => conn.execute_batch(include_str!("schema_api_key_usage.sql")),
+        39 => conn.execute_batch(include_str!("schema_request_speed.sql")),
+        40 => conn.execute_batch(include_str!("schema_summary_index.sql")),
+        41 => conn.execute_batch(include_str!("schema_v41_indexes.sql")),
+        42 => conn.execute_batch(include_str!("schema_task_plugins_source.sql")),
+        43 => v43_upgrade_logs_and_indexes(conn),
+        44 => v44_upgrade_request_speed_status(conn),
+        45 => v45_upgrade_local_direct_device_cols(conn),
+        46 => v46_upgrade_request_ids(conn),
+        47 => v47_upgrade_task_plugins_captcha(conn),
+        48 => conn.execute_batch(include_str!("schema_summary_speed_index.sql")),
         _ => Ok(()),
     }
+}
+
+/// 版本 46：为 `requests` 补齐上下游 request id 两列（请求日志的请求 ID 列与详情）。
+fn v46_upgrade_request_ids(conn: &Connection) -> rusqlite::Result<()> {
+    let has_downstream: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'downstream_request_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_upstream: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'upstream_request_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_downstream > 0 && has_upstream > 0 {
+        return Ok(());
+    }
+    if has_downstream == 0 && has_upstream == 0 {
+        return conn.execute_batch(include_str!("schema_request_ids.sql"));
+    }
+    if has_downstream == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN downstream_request_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if has_upstream == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN upstream_request_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 47：为 `task_plugins` 补充人机验证权限声明与用户开关列。
+fn v47_upgrade_task_plugins_captcha(conn: &Connection) -> rusqlite::Result<()> {
+    let has_declares: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'declares_captcha'",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_allowed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'captcha_allowed'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_declares == 0 {
+        conn.execute_batch(
+            "ALTER TABLE task_plugins ADD COLUMN declares_captcha INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if has_allowed == 0 {
+        conn.execute_batch(
+            "ALTER TABLE task_plugins ADD COLUMN captcha_allowed INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 45：为 `local_direct_refs` 补齐 `device_id` 与 `device_name` 列，支持桌面客户端远端上报本机直连用量。
+fn v45_upgrade_local_direct_device_cols(conn: &Connection) -> rusqlite::Result<()> {
+    let has_device_id: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('local_direct_refs') WHERE name = 'device_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_device_id == 0 {
+        conn.execute_batch(
+            "ALTER TABLE local_direct_refs ADD COLUMN device_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    let has_device_name: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('local_direct_refs') WHERE name = 'device_name'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_device_name == 0 {
+        conn.execute_batch(
+            "ALTER TABLE local_direct_refs ADD COLUMN device_name TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_local_direct_refs_device_agent \
+         ON local_direct_refs(device_id, agent_id, ts DESC);",
+    )?;
+    Ok(())
+}
+
+/// 版本 44：为 `requests` 补齐 `decode_status` 列，记录测速判定状态。
+fn v44_upgrade_request_speed_status(conn: &Connection) -> rusqlite::Result<()> {
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'decode_status'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN decode_status TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 43：为百万级日志 / 请求日志补齐 `routine` 列、回填存量兼容分类，并建立局部 / 覆盖索引。
+fn v43_upgrade_logs_and_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    let has_routine: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('logs') WHERE name = 'routine'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_routine == 0 {
+        conn.execute_batch("ALTER TABLE logs ADD COLUMN routine INTEGER NOT NULL DEFAULT 0;")?;
+    }
+
+    let mut last_id: i64 = 0;
+    const BATCH: usize = 4096;
+    loop {
+        let mut batch_max_id = last_id;
+        let mut fetched = 0usize;
+        let updates = {
+            let mut select = conn.prepare_cached(
+                "SELECT id, ts, level, category, message, data FROM logs \
+                 WHERE id > ?1 \
+                   AND (category IN ('server', 'plugin') \
+                     OR (category = 'account' AND level = 'error') \
+                     OR message LIKE '[%' \
+                     OR instr(COALESCE(data, ''), '\"routine\"') > 0) \
+                 ORDER BY id ASC LIMIT ?2",
+            )?;
+            let rows = select.query_map(rusqlite::params![last_id, BATCH as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (id, ts, raw_level, raw_category, raw_message, raw_data_str) = item?;
+                fetched += 1;
+                batch_max_id = id;
+                let raw_data: Option<serde_json::Value> = raw_data_str
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok());
+                let prepared = crate::server::logs_store::prepare_entry(
+                    crate::server::logs_store::LogEntry {
+                        id: id.max(0) as u64,
+                        ts,
+                        level: raw_level.clone(),
+                        category: raw_category.clone(),
+                        message: raw_message.clone(),
+                        data: raw_data.clone(),
+                    },
+                );
+                let routine = prepared.is_routine();
+                if routine
+                    || prepared.level != raw_level
+                    || prepared.category != raw_category
+                    || prepared.message != raw_message
+                    || prepared.data != raw_data
+                {
+                    let data_json = prepared
+                        .data
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok());
+                    out.push((
+                        prepared.level,
+                        prepared.category,
+                        prepared.message,
+                        data_json,
+                        i64::from(routine),
+                        id,
+                    ));
+                }
+            }
+            out
+        };
+
+        if !updates.is_empty() {
+            let mut update = conn.prepare_cached(
+                "UPDATE logs SET level = ?, category = ?, message = ?, data = ?, routine = ? WHERE id = ?",
+            )?;
+            for (level, category, message, data_json, routine, id) in updates {
+                update.execute(rusqlite::params![
+                    level,
+                    category,
+                    message,
+                    data_json,
+                    routine,
+                    id
+                ])?;
+            }
+        }
+        if fetched < BATCH {
+            break;
+        }
+        last_id = batch_max_id;
+    }
+
+    conn.execute_batch(include_str!("schema_v43_million_logs_indexes.sql"))
 }
 
 /// 版本 22：把「模型目录刷新」那条任务的**失败冷却**清掉（数据修复，无 DDL）。

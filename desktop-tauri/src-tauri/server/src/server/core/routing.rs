@@ -205,6 +205,28 @@ pub fn max_concurrent_of(account: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// 单账号每分钟最大请求数（RPM，0 = 不限）。
+pub fn max_rpm_of(account: &Value) -> u64 {
+    account
+        .get("maxRpm")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// 单账号超出 RPM 后的最长排队等待时间（秒，默认 60；0 = 不等待）。
+pub fn rpm_wait_seconds_of(account: &Value) -> u64 {
+    account
+        .get("rpmWaitSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::server::core::account_store::store_crud::DEFAULT_RPM_WAIT_SECONDS)
+}
+
+/// 该账号最近 1 分钟滑动窗口内的请求数是否已达 RPM 上限（`maxRpm == 0` 恒 false）。
+pub fn at_rpm_limit(account: &Value, id: &str, rpm_used: &HashMap<String, usize>) -> bool {
+    let limit = max_rpm_of(account);
+    limit > 0 && rpm_used.get(id).copied().unwrap_or(0) >= limit as usize
+}
+
 /// 按优先级挑选本次请求使用的账号。
 ///
 /// `accounts` 为 store.listAccounts().accounts 的公开形态；
@@ -470,9 +492,9 @@ pub struct PlanEntry {
     pub name: String,
     pub provider: String,
     /// 状态码：`usable` / `tried` / `disabled` / `cooldown` / `concurrency` /
-    /// `limiter` / `no-credentials`
+    /// `rate-limit` / `limiter` / `no-credentials`
     ///
-    /// `concurrency` 在 `ordered` 末尾时表示「并发已满、排队等槽位」。
+    /// `concurrency` / `rate-limit` 在 `ordered` 末尾时表示「并发或速率已满、排队等配额」。
     pub state: &'static str,
     /// 一句「为什么排这 / 为什么跳过」（队列面板与请求详情直接展示）
     pub reason: String,
@@ -508,6 +530,10 @@ pub struct PlanMeta<'a> {
     pub provider_cursors: Option<&'a HashMap<String, usize>>,
     /// 粘性命中的账号 id（`None` = 无命中）
     pub sticky_account: Option<&'a str>,
+    /// 生效优先级：会话粘滞是否高于消耗顺序（`true` = 粘滞优先，`false` = 消耗顺序优先）
+    pub sticky_beats_order: bool,
+    /// 各账号最近 60 秒滑窗内已发出的请求数（`None` = 不做本地 RPM 过滤）
+    pub rpm_used: Option<&'a HashMap<String, usize>>,
 }
 
 /// 时间戳 → 「HH:MM」短文案（原因句里用，按**操作者本机时区** —— 与请求
@@ -633,7 +659,7 @@ pub fn plan_route(
     meta: &PlanMeta<'_>,
 ) -> RoutePlan {
     let mut ordered: Vec<Value> = Vec::new();
-    let mut queued: Vec<Value> = Vec::new();
+    let mut queued: Vec<(Value, &'static str)> = Vec::new();
     let mut blocked: Vec<PlanEntry> = Vec::new();
     for account in accounts {
         let Some(id) = account_id(account) else { continue };
@@ -667,13 +693,24 @@ pub fn plan_route(
         }
         let reset_at = rate_limit_reset_at(account, keys, now);
         if reset_at > 0 {
-            let scope = if account.pointer("/providerCooldown/resetAt").and_then(Value::as_i64).unwrap_or(0) == reset_at { "提供商" }
-                else if account.pointer("/routingCooldowns/@account/resetAt").and_then(Value::as_i64).unwrap_or(0) == reset_at { "账号" }
-                else { "该账号的当前模型" };
-            blocked.push(entry(
-                "cooldown",
-                format!("{scope}冷却中，{} 恢复（恢复后自动回来）", clock_text(reset_at, now)),
-            ));
+            let account_cooldown = account.pointer("/routingCooldowns/@account");
+            let account_reset = account_cooldown.and_then(|entry| entry.get("resetAt")).and_then(Value::as_i64).unwrap_or(0);
+            let balance_paused = account_reset == reset_at
+                && account_cooldown.and_then(|entry| entry.get("kind")).and_then(Value::as_str) == Some("balance");
+            if balance_paused {
+                blocked.push(entry(
+                    "cooldown",
+                    format!("上游已报余额不足，已暂停派单（{} 后重试或余额回升自动恢复）", clock_text(reset_at, now)),
+                ));
+            } else {
+                let scope = if account.pointer("/providerCooldown/resetAt").and_then(Value::as_i64).unwrap_or(0) == reset_at { "提供商" }
+                    else if account_reset == reset_at { "账号" }
+                    else { "该账号的当前模型" };
+                blocked.push(entry(
+                    "cooldown",
+                    format!("{scope}冷却中，{} 恢复（恢复后自动回来）", clock_text(reset_at, now)),
+                ));
+            }
             continue;
         }
         if super::plugin_host::wasm::catalog::route_allowed(account, &keys.for_account(account)) == Some(false) {
@@ -688,10 +725,14 @@ pub fn plan_route(
             blocked.push(entry("breaker", "连续失败保护中，到保护结束后才允许重新尝试".to_string()));
             continue;
         }
-        // 并发已满 ≠ 不可用：先确认账号本身可用（有凭证/权限/未熔断/未冷却），
-        // 再把当前满员的账号收入队尾排队等槽位，不再直接当作不可用丢弃。
+        // 并发已满或速率已满 ≠ 不可用：先确认账号本身可用（有凭证/权限/未熔断/未冷却），
+        // 再把当前满员的账号收入队尾排队等槽位或配额，不再直接当作不可用丢弃。
         if at_concurrency_limit(account, &id, counts) {
-            queued.push(account.clone());
+            queued.push((account.clone(), "concurrency"));
+            continue;
+        }
+        if meta.rpm_used.is_some_and(|used| at_rpm_limit(account, &id, used)) {
+            queued.push((account.clone(), "rate-limit"));
             continue;
         }
         ordered.push(account.clone());
@@ -718,14 +759,21 @@ pub fn plan_route(
     // 命中账号若正处冷却 / 熔断，本就该让位 —— 命中项能走到这一步就说明它
     // 可用（不可用的在收集阶段已进 `blocked`），两者不冲突。
     let mut sticky_hit = false;
+    let mut sticky_demoted = false;
     if let Some(hit) = meta.sticky_account {
         if let Some(index) = arranged
             .iter()
             .position(|account| super::routing_groups::attempt_key(account) == hit)
         {
-            let hit_account = arranged.remove(index);
-            arranged.insert(0, hit_account);
-            sticky_hit = true;
+            if index == 0 {
+                sticky_hit = true;
+            } else if meta.sticky_beats_order {
+                let hit_account = arranged.remove(index);
+                arranged.insert(0, hit_account);
+                sticky_hit = true;
+            } else {
+                sticky_demoted = true;
+            }
         }
     }
 
@@ -778,6 +826,8 @@ pub fn plan_route(
                 } else {
                     format!("会话粘住，但它当前排在第 {position} 位（正在让位于下面的状态）")
                 }
+            } else if sticky_demoted && Some(super::routing_groups::attempt_key(&account).as_str()) == meta.sticky_account {
+                format!("会话原绑定此账号，但按「消耗顺序优先」让位给第 1 位（当前排在第 {position} 位）")
             } else {
                 match meta.strategy {
                     RouteStrategy::Order => {
@@ -832,23 +882,32 @@ pub fn plan_route(
         })
         .collect();
 
-    queued.sort_by(compare_by_priority);
-    queued.sort_by_key(|account| rank_of(account, meta.sunk));
-    queued.sort_by_key(|account| rank_of(account, meta.resting));
+    queued.sort_by(|left, right| compare_by_priority(&left.0, &right.0));
+    queued.sort_by_key(|(account, _)| rank_of(account, meta.sunk));
+    queued.sort_by_key(|(account, _)| rank_of(account, meta.resting));
     let queued_entries: Vec<PlanEntry> = queued
         .into_iter()
-        .map(|account| {
+        .map(|(account, state)| {
             let id = account_id(&account).unwrap_or("").to_string();
-            let busy = counts.get(&id).copied().unwrap_or(0);
+            let reason = if state == "rate-limit" {
+                let used = meta.rpm_used.and_then(|map| map.get(&id).copied()).unwrap_or(0);
+                let limit = max_rpm_of(&account);
+                format!(
+                    "请求速率已满（近 1 分钟 {used}/{limit} 次），排队等待配额释放 —— 前面的候选都发不出去时它接着上"
+                )
+            } else {
+                let busy = counts.get(&id).copied().unwrap_or(0);
+                format!(
+                    "并发已满（{busy} 个在途已达上限），排队等一个槽位空出来 —— 前面的候选都发不出去时它接着上"
+                )
+            };
             PlanEntry {
                 name: account_name(&account, &id),
                 provider: provider_of(&account).to_string(),
                 account,
                 id,
-                state: "concurrency",
-                reason: format!(
-                    "并发已满（{busy} 个在途已达上限），排队等一个槽位空出来 —— 前面的候选都发不出去时它接着上"
-                ),
+                state,
+                reason,
                 reset_at: 0,
             }
         })
@@ -886,6 +945,8 @@ mod tests {
             cursor: None,
             provider_cursors: Some(cursors),
             sticky_account: None,
+            sticky_beats_order: true,
+            rpm_used: None,
         }
     }
 
@@ -1030,6 +1091,8 @@ mod tests {
             cursor: None,
             provider_cursors: None,
             sticky_account: Some("a3"),
+            sticky_beats_order: true,
+            rpm_used: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1066,6 +1129,8 @@ mod tests {
             cursor: None,
             provider_cursors: Some(&cursors),
             sticky_account: Some("b1"),
+            sticky_beats_order: true,
+            rpm_used: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1094,6 +1159,8 @@ mod tests {
             cursor: None,
             provider_cursors: None,
             sticky_account: Some("a2"),
+            sticky_beats_order: true,
+            rpm_used: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1142,6 +1209,8 @@ mod tests {
             cursor: None,
             provider_cursors: Some(&cursors),
             sticky_account: None,
+            sticky_beats_order: true,
+            rpm_used: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1177,6 +1246,8 @@ mod tests {
             cursor: None,
             provider_cursors: None,
             sticky_account: None,
+            sticky_beats_order: true,
+            rpm_used: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1213,6 +1284,8 @@ mod tests {
             cursor: None,
             provider_cursors: None,
             sticky_account: None,
+            sticky_beats_order: true,
+            rpm_used: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let ordered_ids: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1221,6 +1294,80 @@ mod tests {
         let blocked_ids: Vec<&str> = plan.blocked.iter().map(|entry| entry.id.as_str()).collect();
         assert!(blocked_ids.contains(&"busy_no_cred"));
         assert!(blocked_ids.contains(&"busy_breaker"));
+    }
+
+    /// 消耗顺序优先于会话粘滞：当粘性账号不再位于第 1 位时，立即让位于新首位；
+    /// 若粘性账号仍处于第 1 位，则继续保持粘性命中。
+    #[test]
+    fn consumption_priority_yields_sticky_when_another_account_ranks_first() {
+        let empty_numbers: HashMap<String, i64> = HashMap::new();
+        let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let counts: HashMap<String, usize> = HashMap::new();
+        let keys = CooldownKeys::new("test-model");
+        let accounts = vec![
+            account("a1", "A", 100),
+            account("a2", "A", 110),
+        ];
+        // 场景 1：a2 仍被会话粘住，但 a1 排在消耗顺序第 1 位 → 切到 a1
+        let demoted_meta = PlanMeta {
+            strategy: RouteStrategy::Order,
+            sunk: &empty_numbers,
+            resting: &empty_numbers,
+            open: &empty_ids,
+            limiter_blocked: &empty_ids,
+            cursor: None,
+            provider_cursors: None,
+            sticky_account: Some("a2"),
+            sticky_beats_order: false,
+            rpm_used: None,
+        };
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &demoted_meta);
+        let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(order, vec!["a1", "a2"]);
+        assert!(!plan.sticky_hit);
+        assert!(plan.ordered[1].reason.contains("消耗顺序优先"), "{}", plan.ordered[1].reason);
+
+        // 场景 2：a1 本身就是消耗顺序第 1 位 → 粘性继续生效
+        let top_meta = PlanMeta {
+            sticky_account: Some("a1"),
+            ..demoted_meta
+        };
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &top_meta);
+        let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(order, vec!["a1", "a2"]);
+        assert!(plan.sticky_hit);
+        assert!(plan.ordered[0].reason.contains("会话粘住"), "{}", plan.ordered[0].reason);
+    }
+
+    #[test]
+    fn rpm_limited_account_queues_at_tail_with_rate_limit_state() {
+        let mut limited = account("a1", "A", 100);
+        limited["maxRpm"] = serde_json::json!(2);
+        let spare = account("a2", "A", 110);
+        let accounts = vec![limited, spare];
+        let keys = CooldownKeys::new("test-model");
+        let counts: HashMap<String, usize> = HashMap::new();
+        let rpm_used: HashMap<String, usize> = HashMap::from([("a1".to_string(), 2usize)]);
+        let empty_numbers: HashMap<String, i64> = HashMap::new();
+        let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let meta = PlanMeta {
+            strategy: RouteStrategy::Order,
+            sunk: &empty_numbers,
+            resting: &empty_numbers,
+            open: &empty_ids,
+            limiter_blocked: &empty_ids,
+            cursor: None,
+            provider_cursors: None,
+            sticky_account: None,
+            sticky_beats_order: true,
+            rpm_used: Some(&rpm_used),
+        };
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
+        let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(order, vec!["a2", "a1"]);
+        assert_eq!(plan.ordered[0].state, "usable");
+        assert_eq!(plan.ordered[1].state, "rate-limit");
+        assert!(plan.ordered[1].reason.contains("2/2"));
     }
 }
 

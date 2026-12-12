@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use agent2api_provider_protocol as proto;
 use serde_json::{json, Value};
-use wasmtime::{Caller, InstancePre, Linker, Memory, Module, Store, StoreLimitsBuilder};
+use wasmtime::{Caller, Instance, InstancePre, Linker, Memory, Module, Store, StoreLimitsBuilder};
 
 use super::context::{Context, Shared, Sink};
 
@@ -14,9 +14,25 @@ struct State {
     diagnostics: Arc<super::diagnostics::Invocation>,
     input_bytes: usize,
     // 入站消息超过单次调用上限时在这里留下尺寸；不借用文案判断。
-    input_oversize: Option<(usize, usize)>,
+    input_oversize: Option<InputOversize>,
     reply: Vec<u8>,
     reply_memory: crate::server::core::runtime_capacity::MemoryBudget,
+}
+
+/// 入站消息被拦下时的尺寸与原因。
+#[derive(Clone, Copy)]
+struct InputOversize {
+    size: usize,
+    limit: usize,
+    /// 插件没有上报上限（旧版 SDK），沿用的是历史值；提示更新插件而不是让用户以为只能缩小请求。
+    legacy: bool,
+}
+
+/// 入站消息信封；借用 params 直接序列化，不为大请求再复制一份请求树。
+#[derive(serde::Serialize)]
+struct Envelope<'a> {
+    method: &'a str,
+    params: &'a Value,
 }
 
 impl State {
@@ -80,6 +96,14 @@ fn memory(caller: &mut Caller<'_, State>) -> wasmtime::Result<Memory> {
         .ok_or_else(|| wasmtime::Error::msg("Wasm 缺少内存导出"))
 }
 
+/// 插件 SDK 通过 `a2a_message_limit` 上报自己能接受的单条消息上限（字节）。
+/// 旧版 SDK 没有这个导出，返回 `None`，由调用方沿用历史上限；上报值至多采信到主程序上限。
+async fn plugin_message_limit(store: &mut Store<State>, instance: &Instance) -> wasmtime::Result<Option<usize>> {
+    let Ok(report) = instance.get_typed_func::<(), i32>(&mut *store, "a2a_message_limit") else { return Ok(None) };
+    let bytes = report.call_async(&mut *store, ()).await?;
+    Ok(usize::try_from(bytes).ok().filter(|bytes| *bytes > 0).map(|bytes| bytes.min(super::MAX_MESSAGE)))
+}
+
 fn read(caller: &mut Caller<'_, State>, pointer: i32, length: i32) -> wasmtime::Result<Vec<u8>> {
     if pointer < 0 || length < 0 || length as usize > caller.data().context.message_limit() {
         return Err(wasmtime::Error::msg("Wasm 消息长度无效"));
@@ -89,6 +113,54 @@ fn read(caller: &mut Caller<'_, State>, pointer: i32, length: i32) -> wasmtime::
     let data = memory.data(&*caller).get(pointer as usize..end)
         .ok_or_else(|| wasmtime::Error::msg("Wasm 内存越界"))?;
     Ok(data.to_vec())
+}
+
+/// 仅由原真实对话的下游鉴权头派生按提供商域隔离的调用方摘要；
+/// 清除 JSON 自报值，且只写入十六进制摘要，不暴露原始凭据或授予许可。
+fn caller_digest_spec(provider: &str) -> Option<(&'static str, &'static [u8])> {
+    match provider {
+        "raccoon" => Some(("raccoonCaller", b"agent2api:raccoon-caller:v1")),
+        "workbuddy" => Some(("workbuddyCaller", b"agent2api:workbuddy-caller:v1")),
+        "workbuddy-intl" => Some(("workbuddyIntlCaller", b"agent2api:workbuddy-intl-caller:v1")),
+        "antigravity" => Some(("antigravityCaller", b"agent2api:antigravity-caller:v1")),
+        "trae" => Some(("traeCaller", b"agent2api:trae-caller:v1")),
+        _ => None,
+    }
+}
+
+fn sanitize_params(provider: &str, method: &str, trusted_conversation: bool, params: &mut Value) {
+    let Some(map) = params.as_object_mut() else { return };
+    for key in ["proxy", "proxy_override", "plugin_trace", "client_stream"] { map.remove(key); }
+    if let Some((field, salt)) = caller_digest_spec(provider) {
+        map.remove(field);
+        if method == proto::methods::gateway::CONVERSATION && trusted_conversation {
+            use sha2::{Digest, Sha256};
+            let mut caller = Sha256::new();
+            caller.update(salt);
+            let mut present = false;
+            if let Some(headers) = map.get("headers").and_then(Value::as_object) {
+                for name in ["authorization", "x-api-key", "api-key"] {
+                    if let Some(value) = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .and_then(|(_, value)| value.as_str()).filter(|value| !value.is_empty()) {
+                        caller.update((name.len() as u64).to_be_bytes());
+                        caller.update(name.as_bytes());
+                        caller.update((value.len() as u64).to_be_bytes());
+                        caller.update(value.as_bytes());
+                        present = true;
+                    }
+                }
+            }
+            if present { map.insert(field.into(), json!(format!("{:x}", caller.finalize()))); }
+        }
+    }
+    if let Some(payload) = map.get_mut("payload").and_then(Value::as_object_mut) { payload.remove("proxy"); }
+    if let Some(payload) = map.get_mut("source").and_then(|source| source.get_mut("payload")).and_then(Value::as_object_mut) {
+        payload.remove("proxy");
+    }
+    if let Some(headers) = map.get_mut("headers").and_then(Value::as_object_mut) {
+        headers.retain(|name, _| !matches!(name.to_ascii_lowercase().as_str(),
+            "authorization" | "x-api-key" | "api-key" | "cookie" | "proxy-authorization"));
+    }
 }
 
 impl Runtime {
@@ -158,40 +230,51 @@ impl Runtime {
     pub(super) fn module_digest(&self) -> &str { &self.module_digest }
 
     pub async fn invoke(&self, method: &str, params: Value, timeout: Duration, sink: Option<Sink>) -> Result<Value, proto::WireError> {
-        self.invoke_inner(method, params, timeout, sink, InvocationContext::Ordinary).await
+        self.invoke_inner(method, params, timeout, sink, None, InvocationContext::Ordinary).await
+    }
+
+    pub async fn invoke_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        sink: Option<Sink>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<Value, proto::WireError> {
+        self.invoke_inner(method, params, timeout, sink, cancel, InvocationContext::Ordinary).await
     }
 
     pub(super) async fn invoke_doubao_image(&self, call: super::conversation::ConversationCall,
         mut ended: super::conversation::ExecutionGuard, params: Value, timeout: Duration,
     ) -> Result<Value, proto::WireError> {
-        let result = self.invoke_inner("images.generate", params, timeout, None, InvocationContext::DoubaoImage(call)).await;
+        let result = self.invoke_inner("images.generate", params, timeout, None, None, InvocationContext::DoubaoImage(call)).await;
         ended.finish(result.is_ok());
         result
     }
 
-    pub(super) async fn invoke_claim(&self, method: &str, params: Value, timeout: Duration,
-        owner: super::verification::lease::Owner) -> Result<Value, proto::WireError> {
-        self.invoke_inner(method, params, timeout, None, InvocationContext::Claim(ClaimContext::Ordinary(owner))).await
+    pub(super) async fn invoke_claim_with_cancel(&self, method: &str, params: Value, timeout: Duration,
+        owner: super::verification::lease::Owner, cancel: Option<tokio_util::sync::CancellationToken>) -> Result<Value, proto::WireError> {
+        self.invoke_inner(method, params, timeout, None, cancel, InvocationContext::Claim(ClaimContext::Ordinary(owner))).await
     }
 
     pub(super) async fn invoke_checkin(&self, call: super::checkin_call::CheckinCallRef,
         params: Value, timeout: Duration, owner: Option<super::verification::lease::Owner>,
         persistence: super::checkin_call::persistence::PersistenceSlot,
     ) -> Result<Value, proto::WireError> {
-        self.invoke_inner(proto::methods::gateway::CHECKIN_CLAIM, params, timeout, None,
+        self.invoke_inner(proto::methods::gateway::CHECKIN_CLAIM, params, timeout, None, None,
             InvocationContext::Claim(ClaimContext::Checkin { owner, call, persistence })).await
     }
 
     pub(super) async fn invoke_verification(&self, call: super::verification::VerificationCall) -> Result<Value, proto::WireError> {
         let params = call.params();
         let timeout = call.remaining();
-        self.invoke_inner("admin.action", params, timeout, None, InvocationContext::Verification(call)).await
+        self.invoke_inner("admin.action", params, timeout, None, None, InvocationContext::Verification(call)).await
     }
 
     pub(super) async fn invoke_managed(&self, call: crate::server::core::login::managed::Call,
         params: Value, timeout: Duration, kiro: Option<Arc<super::managed::kiro_execution::KiroExecution>>,
     ) -> Result<Value, proto::WireError> {
-        self.invoke_inner(call.method(), params, timeout, None, InvocationContext::Managed { call, kiro }).await
+        self.invoke_inner(call.method(), params, timeout, None, None, InvocationContext::Managed { call, kiro }).await
     }
 
     pub(super) async fn invoke_doubao_rewards(&self, call: Arc<super::doubao_rewards::Call>,
@@ -200,17 +283,17 @@ impl Runtime {
         let method = if params["claim"].as_str().is_some_and(|claim| !claim.is_empty()) {
             proto::methods::gateway::CLAIM
         } else { proto::methods::gateway::CLAIM_STATUS };
-        self.invoke_inner(method, params, timeout, None, InvocationContext::DoubaoRewards(call)).await
+        self.invoke_inner(method, params, timeout, None, None, InvocationContext::DoubaoRewards(call)).await
     }
 
     pub(super) async fn invoke_desktop_launch(&self, call: super::desktop_launch::binding::Call,
         method: &str, params: Value, timeout: Duration) -> Result<Value, proto::WireError> {
-        self.invoke_inner(method, params, timeout, None, InvocationContext::DesktopLaunch(call)).await
+        self.invoke_inner(method, params, timeout, None, None, InvocationContext::DesktopLaunch(call)).await
     }
 
     pub(super) async fn invoke_desktop_import(&self, call: super::native::chatglm::DesktopCall,
         params: Value, timeout: Duration) -> Result<Value, proto::WireError> {
-        self.invoke_inner(proto::methods::gateway::ACCOUNT_NORMALIZE, params, timeout, None,
+        self.invoke_inner(proto::methods::gateway::ACCOUNT_NORMALIZE, params, timeout, None, None,
             InvocationContext::DesktopImport(call)).await
     }
 
@@ -220,7 +303,7 @@ impl Runtime {
         if !input.matches(&ended) {
             return Err(proto::WireError::with_code("Wasm 对话结束守卫不属于本次调用", "forbidden"));
         }
-        let result = self.invoke_inner(proto::methods::gateway::CONVERSATION, Value::Null, timeout, Some(sink),
+        let result = self.invoke_inner(proto::methods::gateway::CONVERSATION, Value::Null, timeout, Some(sink), None,
             InvocationContext::Conversation(input)).await;
         // 只记录执行返回/中断，不把插件 JSON 的业务状态当成任务成功。
         ended.finish(result.is_ok());
@@ -228,8 +311,11 @@ impl Runtime {
     }
 
     async fn invoke_inner(&self, method: &str, params: Value, timeout: Duration, sink: Option<Sink>,
+        external_cancel: Option<tokio_util::sync::CancellationToken>,
         entry: InvocationContext) -> Result<Value, proto::WireError> {
-        let cancel = sink.as_ref().map(|sink| sink.cancel.clone()).unwrap_or_else(|| self.shared.cancel.child_token());
+        let cancel = sink.as_ref().map(|sink| sink.cancel.clone())
+            .or(external_cancel)
+            .unwrap_or_else(|| self.shared.cancel.child_token());
         use crate::server::core::runtime_capacity::{self as capacity, Class};
         let interactive = matches!(&entry, InvocationContext::Verification(_));
         let (account, caller, input_bytes) = match &entry {
@@ -246,10 +332,15 @@ impl Runtime {
             else if capacity::background() || matches!(method, "tasks.run" | "usage.query" | "checkin.claim" | "claim" | "claim.status" | "models.refresh") {
                 Class::Background
             } else { Class::Interactive };
+        let usage_query = method == proto::methods::gateway::USAGE_QUERY
+            || crate::server::core::usage_query::is_account_query(&self.shared.options.provider, &account);
         let call_deadline = crate::server::core::usage_query::account_query_deadline(&self.shared.options.provider, &account)
             .map_or(tokio::time::Instant::now() + timeout, |deadline| deadline.min(tokio::time::Instant::now() + timeout));
         let query_reserved = !interactive && super::query_queue::reserved(&self.shared, &account, method)?;
-        let diagnostics = super::diagnostics::Invocation::new(&self.shared.options.provider, method, &self.module_digest);
+        let account_name = if account.is_empty() { None } else { self.shared.callbacks.account_name(&account) };
+        let diagnostics = super::diagnostics::Invocation::new(
+            &self.shared.options.provider, method, &self.module_digest, usage_query, &account, account_name,
+        );
         let work = async {
             let wait_started = tokio::time::Instant::now();
             let queue_deadline = (tokio::time::Instant::now() + Duration::from_secs(capacity::limits().queue_wait_seconds)).min(call_deadline);
@@ -350,6 +441,9 @@ impl Runtime {
                     (context, params)
                 }
             };
+            if !context.account.is_empty() {
+                diagnostics.set_account(&context.account, self.shared.callbacks.account_name(&context.account));
+            }
             if method != proto::methods::gateway::INIT && params["provider"].as_str() != Some(self.shared.options.provider.as_str()) {
                 return Err(proto::WireError::with_code("调用不属于当前插件提供商", "forbidden"));
             }
@@ -387,130 +481,37 @@ impl Runtime {
             if let Some(call) = &context.checkin_call { call.observe_context(&context)?; }
             let mut params = params;
             if context.supplied_cookie_file.is_some() { params["source"]["content"] = Value::Null; }
-            if let Some(map) = params.as_object_mut() {
-                for key in ["proxy", "proxy_override", "plugin_trace", "client_stream"] { map.remove(key); }
-                if self.shared.options.provider == "raccoon" {
-                    // 只由原真实对话的下游鉴权头派生关联摘要；不接受JSON自报，不导出Key或授予权限。
-                    map.remove("raccoonCaller");
-                    if method == proto::methods::gateway::CONVERSATION && context.conversation.is_some() {
-                        use sha2::{Digest, Sha256};
-                        let mut caller = Sha256::new();
-                        caller.update(b"agent2api:raccoon-caller:v1");
-                        let mut present = false;
-                        if let Some(headers) = map.get("headers").and_then(Value::as_object) {
-                            for name in ["authorization", "x-api-key", "api-key"] {
-                                if let Some(value) = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name))
-                                    .and_then(|(_, value)| value.as_str()).filter(|value| !value.is_empty()) {
-                                    caller.update((name.len() as u64).to_be_bytes());
-                                    caller.update(name.as_bytes());
-                                    caller.update((value.len() as u64).to_be_bytes());
-                                    caller.update(value.as_bytes());
-                                    present = true;
-                                }
-                            }
-                        }
-                        if present { map.insert("raccoonCaller".into(), json!(format!("{:x}", caller.finalize()))); }
-                    }
-                }
-                if self.shared.options.provider == "workbuddy-intl" {
-                    // 只给原真实对话提供调用方关联摘要；清除自报值，不输出鉴权头或授予新许可。
-                    map.remove("workbuddyIntlCaller");
-                    if method == proto::methods::gateway::CONVERSATION && context.conversation.is_some() {
-                        use sha2::{Digest, Sha256};
-                        let mut caller = Sha256::new();
-                        caller.update(b"agent2api:workbuddy-intl-caller:v1");
-                        let mut present = false;
-                        if let Some(headers) = map.get("headers").and_then(Value::as_object) {
-                            for name in ["authorization", "x-api-key", "api-key"] {
-                                if let Some(value) = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name))
-                                    .and_then(|(_, value)| value.as_str()).filter(|value| !value.is_empty()) {
-                                    caller.update((name.len() as u64).to_be_bytes());
-                                    caller.update(name.as_bytes());
-                                    caller.update((value.len() as u64).to_be_bytes());
-                                    caller.update(value.as_bytes());
-                                    present = true;
-                                }
-                            }
-                        }
-                        if present { map.insert("workbuddyIntlCaller".into(), json!(format!("{:x}", caller.finalize()))); }
-                    }
-                }
-                if self.shared.options.provider == "antigravity" {
-                    // 仅原真实对话的鉴权头派生缓存隔离摘要；清除自报值，不输出凭据或授予许可。
-                    map.remove("antigravityCaller");
-                    if method == proto::methods::gateway::CONVERSATION && context.conversation.is_some() {
-                        use sha2::{Digest, Sha256};
-                        let mut caller = Sha256::new();
-                        caller.update(b"agent2api:antigravity-caller:v1");
-                        let mut present = false;
-                        if let Some(headers) = map.get("headers").and_then(Value::as_object) {
-                            for name in ["authorization", "x-api-key", "api-key"] {
-                                if let Some(value) = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name))
-                                    .and_then(|(_, value)| value.as_str()).filter(|value| !value.is_empty()) {
-                                    caller.update((name.len() as u64).to_be_bytes());
-                                    caller.update(name.as_bytes());
-                                    caller.update((value.len() as u64).to_be_bytes());
-                                    caller.update(value.as_bytes());
-                                    present = true;
-                                }
-                            }
-                        }
-                        if present { map.insert("antigravityCaller".into(), json!(format!("{:x}", caller.finalize()))); }
-                    }
-                }
-                if self.shared.options.provider == "trae" {
-                    // 只在原真实对话中派生调用者关联摘要；不输出鉴权头或把输入当作许可。
-                    map.remove("traeCaller");
-                    if method == proto::methods::gateway::CONVERSATION && context.conversation.is_some() {
-                        use sha2::{Digest, Sha256};
-                        let mut caller = Sha256::new();
-                        caller.update(b"agent2api:trae-caller:v1");
-                        let mut present = false;
-                        if let Some(headers) = map.get("headers").and_then(Value::as_object) {
-                            for name in ["authorization", "x-api-key", "api-key"] {
-                                if let Some(value) = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name))
-                                    .and_then(|(_, value)| value.as_str()).filter(|value| !value.is_empty()) {
-                                    caller.update((name.len() as u64).to_be_bytes());
-                                    caller.update(name.as_bytes());
-                                    caller.update((value.len() as u64).to_be_bytes());
-                                    caller.update(value.as_bytes());
-                                    present = true;
-                                }
-                            }
-                        }
-                        if present { map.insert("traeCaller".into(), json!(format!("{:x}", caller.finalize()))); }
-                    }
-                }
-                if let Some(payload) = map.get_mut("payload").and_then(Value::as_object_mut) { payload.remove("proxy"); }
-                if let Some(payload) = map.get_mut("source").and_then(|source| source.get_mut("payload")).and_then(Value::as_object_mut) {
-                    payload.remove("proxy");
-                }
-                if let Some(headers) = map.get_mut("headers").and_then(Value::as_object_mut) {
-                    headers.retain(|name, _| !matches!(name.to_ascii_lowercase().as_str(),
-                        "authorization" | "x-api-key" | "api-key" | "cookie" | "proxy-authorization"));
-                }
-            }
-            let memory_limit_mib = self.shared.options.effective_memory_mib(method == proto::methods::gateway::CONVERSATION);
+            sanitize_params(&self.shared.options.provider, method, context.conversation.is_some(), &mut params);
+            // 先序列化入站消息：实例内存上限、计算额度与超限判断都以真实字节数为准。
+            let bytes = serde_json::to_vec(&Envelope { method, params: &params })
+                .map_err(|_| super::error("Wasm 输入消息序列化失败"))?;
+            let large_payload_call = method == proto::methods::gateway::CONVERSATION || class == Class::Image;
+            let memory_limit_mib = self.shared.options.effective_memory_mib(large_payload_call, bytes.len());
             let limits = StoreLimitsBuilder::new().memory_size(memory_limit_mib * 1024 * 1024)
                 .instances(1).memories(1).tables(2).table_elements(100_000).trap_on_grow_failure(true).build();
             let memory = capacity::MemoryBudget::new();
             memory.resize(2 * capacity::MIB)?;
             let limits = super::limits::Limits { store: limits, exhausted: false, reason: None, memory, baseline: 2 * capacity::MIB,
                 linear_bytes: 0, table_bytes: 0 };
-            let adaptive = class == Class::Conversation && context.conversation.is_some();
+            let adaptive = (class == Class::Conversation && context.conversation.is_some())
+                || class == Class::Image;
             let budget = super::fuel::Budget::new(adaptive, interactive);
             let mut store = InvocationStore(Store::new(self.module.engine(), State { context, limits, budget, diagnostics: diagnostics.clone(),
-                input_bytes: 0, input_oversize: None, reply: Vec::new(), reply_memory: capacity::MemoryBudget::new() }));
+                input_bytes: bytes.len(), input_oversize: None, reply: Vec::new(), reply_memory: capacity::MemoryBudget::new() }));
             store.limiter(|state| &mut state.limits);
             store.fuel_async_yield_interval(Some(super::fuel::YIELD_INTERVAL)).map_err(|_| super::error("Wasm 调度配置失败"))?;
-            let result = self.execute(&mut store, method, params).await;
-            if let Some((size, limit)) = store.data().input_oversize {
-                // 消息在实例化前就放不下：明确告诉调用方尺寸，而不是折成笼统的资源错误。
-                let hint = if method == proto::methods::gateway::CONVERSATION {
-                    "；请新建会话或减少图片后重试"
-                } else { "" };
-                let message = format!("本次请求约 {:.1} MiB，超过插件单次调用上限 {:.0} MiB{hint}",
-                    size as f64 / capacity::MIB as f64, limit as f64 / capacity::MIB as f64);
+            let result = self.execute(&mut store, bytes).await;
+            if let Some(InputOversize { size, limit, legacy }) = store.data().input_oversize {
+                // 消息在进入实例前就放不下：明确告诉调用方尺寸，而不是折成笼统的资源错误。
+                let message = if legacy {
+                    let hint = if method == proto::methods::gateway::CONVERSATION { "，或新建会话、减少图片后重试" } else { "" };
+                    format!("本次请求约 {:.1} MiB，超过当前插件版本的单次调用上限 {:.0} MiB；请更新插件后重试{hint}",
+                        size as f64 / capacity::MIB as f64, limit as f64 / capacity::MIB as f64)
+                } else {
+                    let hint = if method == proto::methods::gateway::CONVERSATION { "；请新建会话或减少图片后重试" } else { "" };
+                    format!("本次请求约 {:.1} MiB，超过插件单次调用上限 {:.0} MiB{hint}",
+                        size as f64 / capacity::MIB as f64, limit as f64 / capacity::MIB as f64)
+                };
                 store.data().capture(store.get_fuel().ok(), Some("input"));
                 return Err(proto::WireError::with_code(message, "plugin_request_too_large"));
             }
@@ -563,7 +564,10 @@ impl Runtime {
         let result = tokio::select! {
             biased;
             _ = self.shared.cancel.cancelled() => Err(proto::WireError::with_code("Wasm 插件已关闭", "plugin_unavailable")),
-            _ = cancel.cancelled() => Err(proto::WireError::with_code("Wasm 调用已取消", proto::WireError::ABORTED)),
+            _ = cancel.cancelled() => Err(proto::WireError::with_code(
+                if method.starts_with("login.") { "登录已取消" } else { "Wasm 调用已取消" },
+                proto::WireError::ABORTED,
+            )),
             result = tokio::time::timeout_at(call_deadline, work) => result
                 .unwrap_or_else(|_| Err(proto::WireError::with_code("Wasm 插件调用超时", "timeout"))),
         };
@@ -571,14 +575,10 @@ impl Runtime {
         result
     }
 
-    async fn execute(&self, store: &mut Store<State>, method: &str, params: Value) -> wasmtime::Result<Value> {
-        let input = json!({ "method": method, "params": params });
-        let bytes = serde_json::to_vec(&input)?;
-        drop(input);
-        store.data_mut().input_bytes = bytes.len();
-        if bytes.len() > store.data().context.message_limit() {
-            let limit = store.data().context.message_limit();
-            store.data_mut().input_oversize = Some((bytes.len(), limit));
+    async fn execute(&self, store: &mut Store<State>, bytes: Vec<u8>) -> wasmtime::Result<Value> {
+        // 第一道闸按主程序上限拦下明显超限的消息；插件自己的上限要等实例化后由 SDK 上报。
+        if bytes.len() > super::MAX_MESSAGE {
+            store.data_mut().input_oversize = Some(InputOversize { size: bytes.len(), limit: super::MAX_MESSAGE, legacy: false });
             return Err(wasmtime::Error::msg("Wasm 输入消息过大"));
         }
         let fuel = store.data_mut().budget.input(bytes.len());
@@ -589,6 +589,14 @@ impl Runtime {
         let abi = instance.get_typed_func::<(), i32>(&mut *store, "a2a_abi_version")?;
         if abi.call_async(&mut *store, ()).await? != super::manifest::ABI as i32 {
             return Err(wasmtime::Error::msg("Wasm 导出接口版本不一致"));
+        }
+        let reported = plugin_message_limit(store, &instance).await?;
+        let limit = reported.unwrap_or(super::LEGACY_MAX_MESSAGE);
+        store.data_mut().context.message_limit = limit;
+        if bytes.len() > limit {
+            // 旧插件写不进这么大的输入；在分配前拦下，提示更新插件。
+            store.data_mut().input_oversize = Some(InputOversize { size: bytes.len(), limit, legacy: reported.is_none() });
+            return Err(wasmtime::Error::msg("Wasm 输入消息超过插件上报的上限"));
         }
         let allocate = instance.get_typed_func::<i32, i32>(&mut *store, "a2a_alloc")?;
         let call = instance.get_typed_func::<(i32, i32), i64>(&mut *store, "a2a_call")?;
@@ -611,5 +619,97 @@ impl Runtime {
         let data = memory.data(&*store).get(pointer..pointer.checked_add(length).ok_or_else(|| wasmtime::Error::msg("Wasm 输出越界"))?)
             .ok_or_else(|| wasmtime::Error::msg("Wasm 输出越界"))?;
         serde_json::from_slice(data).map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_params;
+    use agent2api_provider_protocol as proto;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    fn expected_digest(salt: &[u8], pairs: &[(&str, &str)]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(salt);
+        for (name, value) in pairs {
+            hasher.update((name.len() as u64).to_be_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value.as_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    #[test]
+    fn workbuddy_conversation_injects_caller_digest_and_strips_auth_headers() {
+        let base = json!({
+            "provider": "workbuddy",
+            "workbuddyCaller": "spoofed-value",
+            "headers": {
+                "Authorization": "Bearer sk-caller-a",
+                "X-API-Key": "key-123",
+                "Cookie": "sid=secret",
+                "X-Custom": "keep-me"
+            }
+        });
+        let mut cn = base.clone();
+        sanitize_params("workbuddy", proto::methods::gateway::CONVERSATION, true, &mut cn);
+
+        let expected = expected_digest(
+            b"agent2api:workbuddy-caller:v1",
+            &[("authorization", "Bearer sk-caller-a"), ("x-api-key", "key-123")],
+        );
+        let digest = cn["workbuddyCaller"].as_str().expect("workbuddyCaller should be injected");
+        assert_eq!(digest, expected);
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+
+        let headers = cn["headers"].as_object().expect("headers object");
+        assert!(!headers.contains_key("Authorization"));
+        assert!(!headers.contains_key("X-API-Key"));
+        assert!(!headers.contains_key("Cookie"));
+        assert_eq!(headers.get("X-Custom").and_then(|v| v.as_str()), Some("keep-me"));
+
+        // 同鉴权头在 CN 与 Intl 下必须域隔离，不可碰撞。
+        let mut intl = base;
+        intl["provider"] = json!("workbuddy-intl");
+        sanitize_params("workbuddy-intl", proto::methods::gateway::CONVERSATION, true, &mut intl);
+        let intl_digest = intl["workbuddyIntlCaller"].as_str().expect("workbuddyIntlCaller should be injected");
+        assert_eq!(
+            intl_digest,
+            expected_digest(
+                b"agent2api:workbuddy-intl-caller:v1",
+                &[("authorization", "Bearer sk-caller-a"), ("x-api-key", "key-123")],
+            ),
+        );
+        assert_ne!(digest, intl_digest);
+    }
+
+    #[test]
+    fn workbuddy_rejects_spoofed_caller_without_trusted_conversation_or_auth() {
+        let mut non_conv = json!({
+            "workbuddyCaller": "spoofed",
+            "headers": { "authorization": "Bearer sk-caller-a" }
+        });
+        sanitize_params("workbuddy", proto::methods::gateway::USAGE_QUERY, true, &mut non_conv);
+        assert!(non_conv.get("workbuddyCaller").is_none());
+        assert!(non_conv["headers"].as_object().unwrap().is_empty());
+
+        let mut untrusted = json!({
+            "workbuddyCaller": "spoofed",
+            "headers": { "authorization": "Bearer sk-caller-a" }
+        });
+        sanitize_params("workbuddy", proto::methods::gateway::CONVERSATION, false, &mut untrusted);
+        assert!(untrusted.get("workbuddyCaller").is_none());
+        assert!(untrusted["headers"].as_object().unwrap().is_empty());
+
+        let mut empty_auth = json!({
+            "workbuddyCaller": "spoofed",
+            "headers": { "authorization": "", "x-custom": "ok" }
+        });
+        sanitize_params("workbuddy", proto::methods::gateway::CONVERSATION, true, &mut empty_auth);
+        assert!(empty_auth.get("workbuddyCaller").is_none());
+        assert_eq!(empty_auth["headers"].as_object().unwrap().len(), 1);
     }
 }

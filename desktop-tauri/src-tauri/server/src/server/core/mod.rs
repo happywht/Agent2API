@@ -63,7 +63,9 @@
 
 pub(crate) mod panel_events;
 pub mod account_order;
+pub mod account_warmup;
 pub mod advertisements;
+pub mod docs;
 pub mod accounts_list;
 mod account_order_balance;
 pub mod account_store;
@@ -93,17 +95,23 @@ pub(crate) mod title_routing;
 // 范围、密钥封装与自动同步的触发口径见该模块头
 pub mod cloud_sync;
 pub mod credential_maintenance;
+pub mod credit_snapshots;
+pub mod daily_credit_burn;
 pub mod crypto;
 pub mod custom_providers;
 pub mod debug_traffic;
 pub mod degrade;
 pub mod egress;
 pub mod endpoints;
+pub mod fingerprint;
 pub mod growth_scheduler;
 pub mod import_ccswitch;
+pub mod import_zcode_switch;
 pub mod key_scope;
+pub mod key_usage;
 pub mod legacy_api_key;
 pub mod limiter;
+pub mod local_direct;
 pub mod login;
 pub mod maintenance;
 pub mod model_meta;
@@ -118,6 +126,8 @@ pub mod panel_oauth;
 /// 与 `providers` 的分工：`providers` 仍是网关对「一家上游」的抽象
 /// （`ProviderAdapter`），本模块提供它的远程实现 `RpcAdapter`。
 pub mod plugin_host;
+pub mod privacy;
+pub mod task_plugins;
 pub mod prompt;
 pub mod protocol;
 pub mod providers;
@@ -136,6 +146,7 @@ pub mod scheduled_tasks;
 // 布局的合法形状由前端 `ui/sidebar-layout.js` 拥有，后端只当不透明文档，
 // 见该模块头
 pub mod sidebar_layout;
+pub mod stream_keepalive;
 // 工具服务（「工具服务」页）：网络搜索 / 视觉分析的上游配置、运行时编排与
 // 本机接入。三种对外协议（Skill / MCP / API）共享同一份上游配置，见该模块头
 pub mod tool_services;

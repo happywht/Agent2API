@@ -33,10 +33,18 @@ pub(super) async fn forward(
     stream: bool,
     telemetry: &Arc<RequestTelemetry>,
 ) -> Result<ForwardOutcome, GatewayError> {
+    telemetry.note_upstream_protocol("claude_cli");
     let link = accounts::load(store, account)?;
     link.check_profile()?;
     let mut request = Request::parse(body)?;
     models::check_model(&link, &request.model)?;
+    let system_proxy = if proxy.is_some() {
+        false
+    } else if let Some(direct) = crate::server::core::plugin_host::account_egress::is_direct(super::ID, account) {
+        !direct
+    } else {
+        accounts::account_proxy(store, account).map(|(_, sp)| sp).unwrap_or(true)
+    };
     // 出口也是进程的固定属性，代理更换后不得悄悄复用旧出口。
     let mut fingerprint = request.identity.clone();
     if let Some(proxy) = &proxy {
@@ -44,6 +52,13 @@ pub(super) async fn forward(
             "\0{}\0{}\0{:?}\0{}\0{}\0{}",
             proxy.protocol, proxy.host, proxy.port, proxy.username, proxy.password, proxy.non_direct
         ));
+    } else if system_proxy {
+        fingerprint.push_str(&format!(
+            "\0system\0{}",
+            crate::server::core::proxies::system::fingerprint()
+        ));
+    } else {
+        fingerprint.push_str("\0direct");
     }
     fingerprint.push_str(&link.executable.to_string_lossy());
     fingerprint.push_str(&link.profile_path.to_string_lossy());
@@ -53,12 +68,20 @@ pub(super) async fn forward(
     let mut lease = Lease::new(selected.handle.clone());
     let preparation = async {
         let prompt = if !selected.waiting_for_tools {
-            request.prompt(selected.start, proxy.as_ref()).await?
+            request.prompt(selected.start, proxy.as_ref(), system_proxy).await?
         } else {
             Vec::new()
         };
-        let results = if selected.waiting_for_tools { request.results(proxy.as_ref()).await? } else { Vec::new() };
-        let alongside = if results.is_empty() { Vec::new() } else { request.alongside_results(proxy.as_ref()).await? };
+        let results = if selected.waiting_for_tools {
+            request.results(proxy.as_ref(), system_proxy).await?
+        } else {
+            Vec::new()
+        };
+        let alongside = if results.is_empty() {
+            Vec::new()
+        } else {
+            request.alongside_results(proxy.as_ref(), system_proxy).await?
+        };
         Ok::<_, GatewayError>((prompt, results, alongside))
     };
     let prepared = tokio::select! { biased;
@@ -77,7 +100,7 @@ pub(super) async fn forward(
         telemetry: telemetry.clone(),
     };
     if let Some(receiver) = selected.new_receiver {
-        runtime::launch(selected.handle.clone(), receiver, store.clone(), account.into(), link, proxy);
+        runtime::launch(selected.handle.clone(), receiver, store.clone(), account.into(), link, proxy, system_proxy);
     }
     selected
         .handle
@@ -92,7 +115,11 @@ pub(super) async fn forward(
         Output::Failed(error) => return Err(error),
         other => other,
     };
-    telemetry.note_first_frame();
+    if stream {
+        telemetry.note_transport_frame();
+    } else {
+        telemetry.note_first_frame();
+    }
     let id = format!("chatcmpl-{}", process::token()?);
     if stream {
         Ok(ForwardOutcome::Stream {
@@ -224,7 +251,7 @@ impl Stream for ClaudeStream {
                 Poll::Ready(Some(Err(std::io::Error::other("Claude 回复在完整终帧前中断"))))
             }
             Poll::Ready(Some(Output::Delta(delta))) => {
-                self.telemetry.note_first_frame();
+                self.telemetry.note_transport_frame();
                 Poll::Ready(Some(Ok(self.frame(delta, None, None))))
             }
             Poll::Ready(Some(Output::Done(reply))) => {

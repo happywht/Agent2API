@@ -42,14 +42,14 @@ export type ProviderGroup = {
 
 export type OutOfScope = { label: string; reason: string; count: number }
 
-export type CheckinSection = 'daily' | 'onboarding' | 'plans' | 'growth'
+export type CheckinSection = 'daily' | 'benefits'
 
 export const CHECKIN_SECTION_OPTIONS = [
   { value: 'daily', label: '每日签到' },
-  { value: 'onboarding', label: '新手福利' },
-  { value: 'plans', label: '活动福利' },
-  { value: 'growth', label: '成长任务' },
+  { value: 'benefits', label: '福利与任务' },
 ] as const
+
+export type BenefitKind = 'all' | 'onboarding' | 'activity' | 'growth'
 
 export type OnboardingSettlement = {
   at: number
@@ -106,9 +106,13 @@ export function growthTaskRunnable(task: GrowthTaskState, mode: 'full' | 'claim'
 }
 
 
+export type ScheduleTargetKind = 'daily' | 'campaign'
+
 /** 条目里的一家：生效时刻 + 今天跑过没有（`builtin` 有值 = 该家自带专属时刻） */
 export type ScheduleProviderRow = {
   id: string
+  provider?: string
+  kind?: ScheduleTargetKind
   label: string
   time: string
   timeEnd?: string
@@ -263,7 +267,13 @@ export type AutoState = {
   enabled: boolean
   lastFiredToday: boolean
   running: boolean
-  providerOptions: { id: string; label: string; builtinTime?: string | null }[]
+  providerOptions: {
+    id: string
+    provider?: string
+    kind?: ScheduleTargetKind
+    label: string
+    builtinTime?: string | null
+  }[]
   /** 缺省补签时刻（「补签时刻」输入框的 placeholder） */
   defaultRetryTime?: string
   schedules: ScheduleEntry[]

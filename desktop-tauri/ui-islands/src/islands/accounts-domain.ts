@@ -40,7 +40,9 @@ import { t } from '../i18n'
 import { limiterHit, limiterStatesOf } from './accounts-limiter-model'
 import { accountReloginText } from './accounts-authorization'
 import { upstreamCooldownOf, upstreamSuspendedReasonOf } from '../../../ui-shared/account-upstream-state'
-import { accountSortBalanceOf, balanceSortStateOf, comparableBalance } from '../../../ui-shared/account-sorting'
+import { accountSortBalanceOf, balanceSortStateOf, comparableBalance, creditExpiryReadingOf, hasCreditExpiryReading } from '../../../ui-shared/account-sorting'
+import { usageHeadlineAmountOf } from '../../../ui-shared/usage-readings'
+export { hasCreditExpiryReading }
 
 // 能力表与插件申报的读取在 accounts-features.ts（那边的模块头说明了查询顺序）。
 // 这里转出去，是因为域层的既有调用点（`providerFeatures` 被 app.js / report.js /
@@ -409,17 +411,9 @@ export function balanceBlockedOf(
     rule.type === 'balance' && rule.action === 'skip' && rule.enabled !== false && rule.threshold > 0)
   if (!rules.length) return false
   if (!entry || typeof entry !== 'object') return false
-  const data = entry as Record<string, unknown>
-  if (data.unlimited) return false
-  // 数字口径与余额列同源：workbuddy 既有形状 totalLeft，其余 available。
-  // **null/undefined 必须显式拦下**：`Number(null)` 是 0（不是 NaN），照直转会把
-  // 「没有积分类读数」（CodeArts 免费版账号的统计里没有积分类计量表、available
-  // 为 null，额度全在福利 token 池）判成「余额为 0」—— 徽章亮起来、用户去查一个
-  // 不存在的问题，而它恰恰违反了上面「拿不出证据就不亮徽章」的口径。
-  const raw = data.totalLeft ?? data.available
-  if (raw === null || raw === undefined || raw === '') return false
-  const remaining = Number(raw)
-  return Number.isFinite(remaining) && rules.some(rule => remaining < rule.threshold)
+  const headline = usageHeadlineAmountOf(entry)
+  if (!headline || headline.unlimited || headline.value === null) return false
+  return rules.some(rule => headline.value! < rule.threshold)
 }
 
 /**
@@ -695,22 +689,7 @@ export function supportsCreditDetail(account: AccountRecord | null | undefined):
  * 两处问的是同一件事：这份包现在还值不值得关心。
  */
 export function creditExpiryOf(entry: UsageEntry, now = Date.now()): number | null {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
-  const data = entry as Record<string, unknown>
-  const packs = Array.isArray(data.credits) ? data.credits as Array<Record<string, unknown>> : []
-  let best: number | null = null
-  for (const pack of packs) {
-    if (!pack || typeof pack !== 'object') continue
-    if (pack.snapshot === true || pack.record === true || pack.daily === true || pack.unlimited === true) continue
-    const expire = Number(pack.expireAt)
-    if (!Number.isFinite(expire) || expire <= 0 || expire <= now) continue
-    const remain = pack.remain
-    // 剩余读到 0 就是花完了；读不到（缺键）时不猜 —— 与 creditRowsOf 的 exhausted
-    // 判据同一取向：两侧都读不到就不下结论，宁可让它参与排序
-    if (remain !== null && remain !== undefined && remain !== '' && Number(remain) <= 0) continue
-    if (best === null || expire < best) best = expire
-  }
-  return best
+  return creditExpiryReadingOf(entry, now)
 }
 
 /**
@@ -1207,7 +1186,7 @@ export function formatResetText(resetAt: unknown): string {
   const time = Number(resetAt)
   if (!Number.isFinite(time) || time <= 0 || time <= Date.now()) return RESET_UNKNOWN
   const date = new Date(time)
-  const clock = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const clock = date.toLocaleTimeString(typeof document === 'undefined' ? undefined : document.documentElement.lang || undefined, { hour: '2-digit', minute: '2-digit', hour12: false })
   // 按自然日求差而不是按 24 小时：今晚 23:50 到明天 00:10 只差 20 分钟，但用户嘴里
   // 它就是「明天」，按毫秒差算会显示成「今天」，与直觉相反
   const days = Math.round((startOfDay(date) - startOfDay(new Date())) / 86400e3)
@@ -1239,7 +1218,7 @@ export function editionSuffix(account: AccountRecord | null | undefined): string
 }
 
 /** 健康标签（结构化；原来由 accountTags 直接拼 HTML，现在交给 React 渲染成 Badge） */
-export type AccountTag = { text: string; kind: 'plain' | 'bad'; title: string }
+export type AccountTag = { text: string; kind: 'plain' | 'bad' | 'warn'; title: string }
 
 /**
  * 状态标签集合：这一区只表达**健康状态**。
@@ -1251,12 +1230,25 @@ export type AccountTag = { text: string; kind: 'plain' | 'bad'; title: string }
  */
 export function accountTags(account: AccountRecord): AccountTag[] {
   const suspendedReason = upstreamSuspendedReasonOf(account)
+  const breakerUntil = Number(account.breakerUntil) || 0
+  const breakerRemaining = breakerUntil > Date.now()
+    ? Math.max(1, Math.ceil((breakerUntil - Date.now()) / 1000))
+    : 0
   return [
     suspendedReason
       ? {
         text: t('上游限制 · 已禁用'),
         kind: 'bad' as const,
         title: suspendedReason,
+      }
+      : null,
+    breakerRemaining > 0
+      ? {
+        text: t('熔断中 · 剩余 {seconds} 秒', { seconds: breakerRemaining }),
+        kind: 'warn' as const,
+        title: Number(account.breakerFailures) > 0
+          ? t('连续失败 {count} 次触发熔断，路由正在跳过该账号。到期后自动试探恢复，模型测试通过也会立即解除。', { count: Number(account.breakerFailures) })
+          : t('连续失败触发熔断，路由正在跳过该账号。到期后自动试探恢复，模型测试通过也会立即解除。'),
       }
       : null,
     account.needsRelogin

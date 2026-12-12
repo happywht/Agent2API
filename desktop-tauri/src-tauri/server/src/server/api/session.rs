@@ -67,7 +67,16 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         .get("configured")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    ok_json(json!({
+    let expected_icons_rev = query
+        .get("iconsRev")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let (provider_icons, provider_icons_rev) = crate::server::core::blocking::in_place(
+        crate::server::core::plugin_host::provider_icons_with_rev,
+    );
+    let icons_unchanged = expected_icons_rev.as_deref() == Some(provider_icons_rev.as_str());
+    let mut payload = json!({
         "health": {
             "upstreamConfigured": configured,
             "upstreamBaseUrl": summary.get("baseUrl").cloned().unwrap_or(Value::Null),
@@ -99,7 +108,9 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         // 同一份合并结果：界面上的模型清单必须等于客户端能拿到的清单，否则用户会照着一个
         // 路由不到的模型名去调（改造前这里只读 workbuddy 单家，另三家在界面上不可见）。
         // 每条另带 provider / providerLabel，供网关页按家分组。
-        "models": crate::server::core::providers::catalog::session_models(state.store()),
+        "models": crate::server::core::blocking::in_place(|| {
+            crate::server::core::providers::catalog::session_models(state.store())
+        }),
         // 启动期的历史统计整理是否还在后台跑（模型维度回填 / 来源维度回填 /
         // 保留期裁剪）。界面可据此显示一条轻提示；它不影响账号与转发。
         "maintenance": { "running": state.startup_maintenance_running() },
@@ -115,10 +126,19 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         //
         // 没申报的家不在表里 —— 界面走自己的兜底表，旧插件照常工作。
         "accountFeatures": account_features(),
+        "claimVerificationProviders": crate::server::core::plugin_host::wasm::claim_verification_providers(),
+        "accountVerificationProviders": crate::server::core::plugin_host::wasm::account_verification_providers(),
         "desktopLaunch": crate::server::core::plugin_host::wasm::desktop_launch::summaries(),
-        "providerIcons": crate::server::core::blocking::in_place(crate::server::core::plugin_host::provider_icons),
+        "desktopLaunchHost": crate::server::core::plugin_host::wasm::desktop_launch::host_status(),
+        "providerIconsRev": provider_icons_rev,
         "pluginStartup": plugin_startup,
-    }))
+    });
+    if icons_unchanged {
+        payload["providerIconsUnchanged"] = Value::Bool(true);
+    } else {
+        payload["providerIcons"] = provider_icons;
+    }
+    ok_json(payload)
 }
 
 /// 插件与内置订阅共用的公开账号能力表。
@@ -332,12 +352,22 @@ async fn read_login_methods(
                 return Err(GatewayError::with_status(502, "WASM 插件未声明短信登录能力"));
             }
             sms.validate()?;
-            if sms.challenge.is_some()
-                && (adapter.provider_id() != "codar"
-                    || (crate::server::core::plugin_host::wasm::owns(adapter.provider_id())
-                        && !crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "login.sms.alicom4.v1")))
-            {
-                return Err(GatewayError::with_status(502, "插件未声明短信人机验证能力"));
+            if let Some(challenge) = &sms.challenge {
+                if crate::server::core::plugin_host::wasm::owns(adapter.provider_id()) {
+                    let allowed = match challenge {
+                        crate::server::core::login::sms::Challenge::Alicom4 { .. } => {
+                            crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "login.sms.alicom4.v1")
+                                || crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "login.captcha.alicom4.v1")
+                        }
+                        crate::server::core::login::sms::Challenge::Aliyun { .. } => {
+                            crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "login.captcha.aliyun.v1")
+                        }
+                        _ => false,
+                    };
+                    if !allowed {
+                        return Err(GatewayError::with_status(502, "插件未声明短信人机验证能力"));
+                    }
+                }
             }
             sms.phone_label = login_text(&sms.phone_label);
             sms.phone_placeholder = login_text(&sms.phone_placeholder);
@@ -481,23 +511,35 @@ fn checked_login_proxy(
     value: Option<&Value>,
 ) -> Result<Option<crate::server::core::login::LoginProxySelection>, crate::server::errors::GatewayError> {
     use crate::server::core::login::LoginProxySelection;
-    use crate::server::core::proxies::{chain, normalize_account_proxy, resolve_account_proxy, ResolvedProxy};
+    use crate::server::core::proxies::{
+        chain, is_direct_config, normalize_account_proxy, resolve_account_proxy, ResolvedProxy,
+    };
     use crate::server::errors::GatewayError;
     let Some(value) = value else { return Ok(None) };
     if !value.is_null() && !value.is_object() {
         return Err(GatewayError::bad_request("登录代理配置必须是对象或 null"));
     }
-    // null（现有表单）及显式 direct 都记为直连，不能与「没有选择」混淆。
-    let direct = value.get("source").and_then(Value::as_str)
-        .is_some_and(|source| source.trim().eq_ignore_ascii_case("direct"));
-    let config = normalize_account_proxy(if direct { &Value::Null } else { value })
-        .map_err(|_| GatewayError::bad_request("登录代理配置无效，请检查代理来源、主机与端口"))?
-        .unwrap_or_else(|| json!({ "source": "direct" }));
-    if config.get("source").and_then(Value::as_str) == Some("direct") {
+    if is_direct_config(Some(value)) {
         let selected = chain::capture_selected(None)
             .map_err(|_| GatewayError::bad_request("登录直连出口无法准备"))?;
-        return Ok(Some(LoginProxySelection { config, resolved: Value::Null, selected }));
+        return Ok(Some(LoginProxySelection {
+            config: json!({ "source": "direct" }),
+            resolved: Value::Null,
+            selected,
+            direct: true,
+        }));
     }
+    let normalized = normalize_account_proxy(value)
+        .map_err(|_| GatewayError::bad_request("登录代理配置无效，请检查代理来源、主机与端口"))?;
+    let Some(config) = normalized else {
+        // null 或 { source: "system" }：系统代理（默认）
+        return Ok(Some(LoginProxySelection {
+            config: Value::Null,
+            resolved: Value::Null,
+            selected: chain::capture_system_proxy(),
+            direct: false,
+        }));
+    };
     if crate::server::core::proxies::is_rotate_config(&config) {
         return Err(GatewayError::bad_request("登录代理不支持轮询出网，请选择一条已保存的代理"));
     }
@@ -514,7 +556,12 @@ fn checked_login_proxy(
         .map_err(|_| GatewayError::bad_request("登录代理链无法准备，请检查所选代理及系统上游"))?;
     let resolved = selected.wire_json()
         .map_err(|_| GatewayError::bad_request("登录代理出口无法准备，已拒绝回退默认出口"))?;
-    Ok(Some(LoginProxySelection { config, resolved, selected }))
+    Ok(Some(LoginProxySelection {
+        config,
+        resolved,
+        selected,
+        direct: false,
+    }))
 }
 
 fn login_start_response(
@@ -639,6 +686,7 @@ pub async fn login_start(State(state): State<ServerState>, headers: HeaderMap, b
         }
         if let Some(selection) = &proxy {
             options["proxy"] = selection.resolved.clone();
+            options["proxy_override"] = json!(selection.direct || !selection.resolved.is_null());
         }
         let request_id = request
             .get("requestId")
@@ -932,7 +980,7 @@ pub async fn login_callback(State(state): State<ServerState>, body: Bytes) -> Re
         return management_error(400, "缺少 callbackUrl（登录回调地址）");
     }
     if state.login().tasks().get(&task_state).is_some_and(|task| task.snapshot().managed) {
-        return management_error(400, "托管登录请在当前步骤提交完整回调，不接受旧回调入口");
+        return management_error(400, "托管登录请在当前步骤提交完整回调（接口调用请使用 POST /api/session/login/interaction），不接受旧回调入口");
     }
     if state.login().tasks().get(&task_state).is_some_and(|task| task.snapshot().sms) {
         return management_error(400, "短信登录请在当前步骤提交验证码，不接受网页回调");

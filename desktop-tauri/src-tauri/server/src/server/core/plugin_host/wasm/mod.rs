@@ -1,6 +1,7 @@
 //! 无 WASI 的嵌入式插件；每次调用独立实例，账号、网络与临时资源由主程序持有。
 
 pub(crate) mod account_origin;
+pub mod antigravity_acp;
 pub(crate) mod aws_oidc;
 pub(crate) mod catalog;
 pub(super) mod catpaw_account;
@@ -42,6 +43,7 @@ pub(crate) mod managed_policy;
 pub(crate) mod managed_task;
 pub(crate) mod manifest;
 pub(crate) mod native;
+pub(crate) mod origin_policy;
 mod progress;
 mod protocol;
 mod qoder_umid;
@@ -67,7 +69,11 @@ use agent2api_provider_protocol as proto;
 use context::Sink;
 use runtime::Runtime;
 
-const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+/// 单次调用消息上限，主程序与插件之间四个方向共用：入站请求、插件输出、插件发起的宿主调用与宿主回应。
+const MAX_MESSAGE: usize = 128 * 1024 * 1024;
+/// 旧版 SDK 没有导出 `a2a_message_limit`，这类插件仍按历史上限运行；
+/// 超过它的请求在进入实例前拦下并提示更新插件，而不是进实例后以协议错误失败。
+pub(super) const LEGACY_MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 pub(super) struct Embedded {
     pub runtime: tokio::sync::RwLock<Option<Arc<Runtime>>>,
@@ -93,11 +99,17 @@ fn error(message: impl Into<String>) -> proto::WireError {
 
 pub(crate) fn allocation() -> &'static str { compilation::allocation() }
 
+pub(crate) fn configure_compatible_target(config: &mut wasmtime::Config) -> Result<bool, String> {
+    compilation::configure_compatible_target(config)
+}
+
 pub(crate) fn contract() -> serde_json::Value {
     serde_json::json!({ "abi": manifest::ABI, "capabilities": manifest::CAPABILITIES,
-        "limits": { "messageBytes": MAX_MESSAGE, "streamChunkBytes": 64 * 1024, "resourceBytes": 96 * 1024 * 1024,
+        "limits": { "messageBytes": MAX_MESSAGE, "legacyMessageBytes": LEGACY_MAX_MESSAGE,
+            "streamChunkBytes": 64 * 1024, "resourceBytes": resources::MAX_BYTES,
             "stackBytes": compilation::MAX_WASM_STACK_BYTES,
             "defaultMemoryMib": manifest::DEFAULT_MEMORY_MIB, "maxMemoryMib": manifest::MAX_MEMORY_MIB,
+            "conversationMemoryMib": manifest::CONVERSATION_MEMORY_MIB, "peakMemoryMib": manifest::PEAK_MEMORY_MIB,
             "accountStateBytes": 2 * 1024 * 1024, "conversationTtlMs": 86_400_000,
             "publicImageBytes": resource_fetch::MAX_IMAGE_BYTES, "publicDownloadBytes": resource_fetch::MAX_TOTAL_BYTES,
             "protocolConverters": protocol::MAX_CONVERTERS, "protocolChunkBytes": protocol::MAX_CHUNK_BYTES,
@@ -117,7 +129,11 @@ pub(crate) fn contract() -> serde_json::Value {
             "categoryValues": ["checkin", "growth", "rewards", "maintenance", "other"],
             "categoryGrantsPermissions": false, "accountScope": "current_provider_current_account" },
         "desktopLaunch": desktop_launch::contract(),
-        "nativeHelpers": "explicit_grant_pinned_package", "network": "https_exact_origins_no_redirects",
+        "antigravityAcp": antigravity_acp::contract(),
+        "nativeHelpers": "explicit_grant_pinned_package",
+        "network": "https_origins_and_single_label_subdomains_no_redirects",
+        "networkOriginRules": { "exact": "https://host[:port]", "wildcardSubdomain": "https://*.<registrable-domain>",
+            "singleLabelOnly": true, "defaultPortOnly": true, "redirects": false, "directPrivateIpBlocked": true },
         "accountOrigin": { "capability": account_origin::CAPABILITY, "method": "http.open_account",
             "authorization": "current_installed_runtime_current_account_routes", "source": "current_account_secret",
             "proxySupported": true },
@@ -148,4 +164,26 @@ pub fn owns(provider: &str) -> bool {
 pub(crate) fn has_capability(provider: &str, capability: &str) -> bool {
     super::host_for_provider(provider).and_then(|host| host.options.wasm.clone())
         .is_some_and(|options| options.allows(capability))
+}
+
+pub(crate) fn claim_verification_providers() -> Vec<String> {
+    let mut providers: Vec<String> = super::runtime::provider_infos()
+        .into_iter()
+        .map(|info| info.id.as_str().to_string())
+        .filter(|id| has_capability(id, verification::CLAIM_CAPABILITY))
+        .collect();
+    providers.sort();
+    providers.dedup();
+    providers
+}
+
+pub(crate) fn account_verification_providers() -> Vec<String> {
+    let mut providers: Vec<String> = super::runtime::provider_infos()
+        .into_iter()
+        .map(|info| info.id.as_str().to_string())
+        .filter(|id| has_capability(id, verification::CAPABILITY))
+        .collect();
+    providers.sort();
+    providers.dedup();
+    providers
 }

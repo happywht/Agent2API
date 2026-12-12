@@ -118,6 +118,10 @@ pub async fn get_system_info(
             // 编译期版本：桌面壳会用它自己的运行时 package_info 覆盖显示，
             // 其余形态这就是唯一真值（与 `/api/update/check` 的缺省口径一致）
             "version": CURRENT_VERSION,
+            "minDesktopClientVersion": ({
+                let min = update::min_desktop_client_version();
+                if min.is_empty() { Value::Null } else { Value::String(min) }
+            }),
             "license": "AGPL-3.0-only",
             "sourceUrl": "https://github.com/aimod-cc/Agent2API",
             "licenseUrl": "https://github.com/aimod-cc/Agent2API/blob/main/LICENSE",
@@ -171,6 +175,7 @@ pub async fn get_system_info(
         "features": {
             "debugMode": snapshot.debug_mode(),
             "sanitizeFingerprints": snapshot.sanitize_fingerprints(),
+            "privacyRedaction": snapshot.privacy_settings().settings.enabled,
             "cors": snapshot.cors_enabled(),
             "developerRoleCompat": snapshot.developer_role_compat(),
             "thirdPartyReasoningCollapse": snapshot.third_party_reasoning_collapse(),

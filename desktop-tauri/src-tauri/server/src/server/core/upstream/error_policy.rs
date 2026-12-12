@@ -7,7 +7,7 @@ use crate::server::logging;
 
 #[path = "error_policy_evidence.rs"]
 mod evidence;
-pub(super) use evidence::{detail, gateway_class};
+pub(super) use evidence::{detail, gateway_class, reset as reset_from_body};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ErrorDecision {
@@ -43,7 +43,11 @@ impl ErrorDecision {
         Some(rule)
     }
     pub fn retry_delay(&self, suggested: u64) -> u64 {
-        let required = self.reset_at.map(|at| at.saturating_sub(logging::now_ms()).max(0) as u64).unwrap_or(0);
+        let required = if self.rule.cooldown == CooldownMode::None {
+            0
+        } else {
+            self.reset_at.map(|at| at.saturating_sub(logging::now_ms()).max(0) as u64).unwrap_or(0)
+        };
         self.interval_ms.max(suggested).max(required)
     }
 }
@@ -75,11 +79,20 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
             kind = inferred;
         }
     }
+    let classified_specific = classified.is_some_and(|item| {
+        !item.codes.is_empty() && !matches!(item.kind, ErrorKind::RateLimit | ErrorKind::Quota | ErrorKind::Unknown)
+    });
+    if !local && !classified_specific
+        && matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota | ErrorKind::Unknown)
+        && evidence::balance_message_signal(body, class)
+    {
+        kind = ErrorKind::Balance;
+    }
     let (resolved, rule_source) = settings.resolve_with(&declared.rules, kind, status, &code_refs, provider, model);
     let rule = resolved.clone();
     let upstream_scope = evidence::scope(body);
     let mut scope = match (rule.scope, upstream_scope) {
-        (_, CooldownScope::Provider) => CooldownScope::Provider,
+        // 上游正文最多把影响扩大到账号（见 evidence::scope）；提供商级只由规则自己指定
         (CooldownScope::Auto | CooldownScope::Model, CooldownScope::Account) => CooldownScope::Account,
         (CooldownScope::Auto, _) => {
             if upstream_scope == CooldownScope::Model {
@@ -114,8 +127,12 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
         }
     }
     let exception = rule_source != RuleSource::Global;
+    let interval_ms = rule
+        .interval_seconds
+        .unwrap_or(settings.interval_seconds)
+        .saturating_mul(1000);
     ErrorDecision { rule, rule_source, kind, action, scope, reset_at, hard_stop, exception, model: model.to_string(),
-        interval_ms: settings.interval_seconds.saturating_mul(1000), floor_ms: if matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota) {
+        interval_ms, floor_ms: if matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota) {
             settings.cooldown_floor_seconds.saturating_mul(1000)
         } else { 0 } }
 }
@@ -197,8 +214,18 @@ pub(super) fn remember_cooldown(service: &super::UpstreamService, settings: &con
     error: &GatewayError, decision: &ErrorDecision) -> Option<Value> {
     if account_id.is_empty() { return None; }
     let rule = decision.cooldown_rule(settings)?;
-    crate::server::core::blocking::in_place(|| service.store.mark_policy_cooldown(account_id, model, decision.scope,
-        error.status_code, error.upstream_code, decision.reset_at, &error.message, &rule, decision.floor_ms))
+    let balance_baseline = if decision.kind == ErrorKind::Balance && decision.scope == CooldownScope::Account {
+        crate::server::core::usage_records::balance_facts()
+            .get(account_id)
+            .and_then(|fact| fact.remaining)
+            .filter(|value| value.is_finite())
+    } else {
+        None
+    };
+    crate::server::core::blocking::in_place(|| service.store.mark_policy_cooldown_with_baseline(
+        account_id, model, decision.scope, error.status_code, error.upstream_code,
+        decision.reset_at, &error.message, &rule, decision.floor_ms, balance_baseline,
+    ))
 }
 
 pub(super) fn exclude_provider(service: &super::UpstreamService, providers: &[&str], model: &str, provider: &str,

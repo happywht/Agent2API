@@ -134,6 +134,12 @@ impl Context {
             "managed_task.create" | "managed_task.observe" | "managed_task.read" | "managed_task.status" | "managed_task.close" => {
                 self.managed_task_service(method, &params).await
             }
+            "agy.acp.status" | "agy.acp.install" | "agy.acp.models" | "agy.acp.usage"
+                | "agy.acp.refresh" | "agy.acp.verify_import"
+                | "agy.acp.login.start" | "agy.acp.login.callback" | "agy.acp.login.cancel"
+                | "agy.acp.chat" => {
+                super::antigravity_acp::invoke(self, method, &params).await
+            }
             "login.desktop.credentials.take" => {
                 self.permission("login.desktop.chatglm.v1")?;
                 self.desktop_import.as_ref().ok_or_else(||
@@ -210,12 +216,19 @@ impl Context {
                 ).to_string());
                 if !self.proxy_selected {
                     self.proxy = match record["proxy"]["state"].as_str() {
-                        Some("failed") => return Err(super::error("账号代理不可用")),
+                        Some("failed") => {
+                            let raw = record["proxy"]["message"].as_str().unwrap_or("");
+                            return Err(account_proxy_unavailable(raw));
+                        }
                         Some("resolved") => record["proxy"]["proxy"].clone(),
-                        Some("static") => script::resolve_proxy(&json!({ "config": record["proxy"]["config"] }))?,
+                        Some("static") => script::resolve_proxy(&json!({ "config": record["proxy"]["config"] }))
+                            .map_err(|error| account_proxy_unavailable(&error.message))?,
                         _ => Value::Null,
                     };
-                    self.system_proxy_when_unset &= record["proxy"]["state"] == "unset";
+                    let is_direct = record["proxy"]["state"] == "static"
+                        && record["proxy"]["config"]["source"] == "direct";
+                    self.proxy_direct_override = is_direct;
+                    self.system_proxy_when_unset = record["proxy"]["state"] == "unset";
                     self.proxy_selected = true;
                 }
                 let mut record = record;
@@ -351,7 +364,14 @@ impl Context {
                 let url = params["url"].as_str().ok_or_else(||
                     proto::WireError::with_code("公共图片下载地址必须是文本", "bad_params"))?;
                 let ordinary = super::managed_task::OrdinaryPolicy::from_options(&self.shared.options)?;
-                self.blobs.fetch_public(url, ordinary).await
+                let account_proxy = crate::server::core::proxies::ResolvedProxy::from_json(&self.proxy)
+                    .map_err(|reason| super::error(format!("账号代理配置不可用，无法下载公共图片：{reason}")))?;
+                let egress = super::resource_fetch::Egress {
+                    account_proxy,
+                    direct_override: self.proxy_direct_override,
+                    system_proxy_when_unset: self.system_proxy_when_unset,
+                };
+                self.blobs.fetch_public(url, ordinary, &egress).await
             }
             "resource.create" | "resource.append" | "resource.seal" | "resource.read" | "resource.remove" => {
                 self.permission("resources.v1")?;
@@ -380,7 +400,7 @@ impl Context {
                 let ordinary = super::managed_task::OrdinaryPolicy::from_options(&self.shared.options)?;
                 super::http::guard_ordinary(ordinary, &params)?;
                 super::http::guard_token_exchange(self, &params)?;
-                self.shared.options.check_url(text(&params, "url"), websocket)?;
+                let origin_match = self.shared.options.check_url_match(text(&params, "url"), websocket)?;
                 if self.user_agent.is_none() && !self.account.is_empty() {
                     let account = self.account()?.to_string();
                     let record = self.shared.callbacks.store_get(provider.clone(), account).await?;
@@ -402,6 +422,15 @@ impl Context {
                 if params["body"].as_str().is_some_and(|body| body.len() > super::MAX_MESSAGE) {
                     return Err(super::error("插件请求体过大"));
                 }
+                if !websocket
+                    && self.conversation.is_some()
+                    && !self.upstream_protocol_explicit
+                    && params["method"].as_str().unwrap_or("GET").eq_ignore_ascii_case("POST")
+                {
+                    if let Some(inferred) = infer_upstream_protocol_from_url(text(&params, "url")) {
+                        self.note_upstream_protocol(inferred, false);
+                    }
+                }
                 let id = format!("wasm-{}", crate::server::core::protocol::random_id("net"));
                 // 沿用旧入口：这些字段始终由宿主覆盖；绝对 deadline 只走 Rust 类型，不读 JSON。
                 params["id"] = json!(id);
@@ -411,12 +440,24 @@ impl Context {
                 params["max_chunk"] = json!(64 * 1024);
                 super::http::guard_ordinary(ordinary, &params)?;
                 if websocket {
+                    let via_system_proxy = self.system_proxy_when_unset
+                        && crate::server::core::proxies::system::intercepts(text(&params, "url"));
+                    if origin_match == super::origin_policy::OriginMatch::WildcardSubdomain
+                        && !via_system_proxy
+                        && crate::server::core::proxies::ResolvedProxy::from_json(&self.proxy)
+                            .map_err(|reason| super::error(format!("账号代理配置不可用：{reason}")))?
+                            .is_none()
+                    {
+                        super::origin_policy::resolve_direct_wildcard(text(&params, "url")).await?;
+                    }
                     self.resources.insert(id.clone(), "ws");
                     let result = script::open_ws_with_policy(&params, self.system_proxy_when_unset).await;
                     if result.is_err() { self.resources.remove(&id); }
                     result
                 } else {
                     if let Some((result, handle)) = self.workbuddy_http(&params, deadline).await? {
+                        let id = handle.id().to_string();
+                        self.attach_http_rejection_observer(&id, &result);
                         return self.keep_http(result, handle, deadline);
                     }
                     if let Some((result, handle)) = self.doubao_http(&params, deadline).await? {
@@ -436,8 +477,30 @@ impl Context {
                     }
                     let body = super::http::body(self, &params, deadline)?;
                     deadline.check()?;
+                    let via_system_proxy = self.system_proxy_when_unset
+                        && crate::server::core::proxies::system::intercepts(text(&params, "url"));
+                    let direct_pinned = if origin_match == super::origin_policy::OriginMatch::WildcardSubdomain
+                        && !via_system_proxy
+                        && crate::server::core::proxies::ResolvedProxy::from_json(&self.proxy)
+                            .map_err(|reason| super::error(format!("账号代理配置不可用：{reason}")))?
+                            .is_none()
+                    {
+                        match deadline.run(super::origin_policy::resolve_direct_wildcard(text(&params, "url"))).await? {
+                            super::origin_policy::DirectResolution::PinnedPublic { host, addresses } => {
+                                Some(crate::server::core::egress::resolved_client(None, false, &host, &addresses)
+                                    .map_err(|_| super::error("无法创建受控网络出口连接"))?)
+                            }
+                            super::origin_policy::DirectResolution::TunFakeIp => None,
+                        }
+                    } else {
+                        None
+                    };
+                    deadline.check()?;
                     self.guard_http_submission(&params)?;
-                    let opened = script::open_body_with_policy(&params, body, self.system_proxy_when_unset, deadline).await;
+                    let opened = match direct_pinned {
+                        Some(client) => script::open_pinned_body(&params, body, client, deadline).await,
+                        None => script::open_body_with_policy(&params, body, self.system_proxy_when_unset, deadline).await,
+                    };
                     self.finish_http_submission(&opened);
                     let (result, handle) = opened?;
                     self.keep_http(result, handle, deadline)
@@ -449,6 +512,7 @@ impl Context {
                     Some(handle) => handle.read().await,
                     None => Err(super::error("当前调用的 HTTP 连接已结束")),
                 };
+                self.observe_http_rejection(&id, &result);
                 if let (Some(turn),Ok(value)) = (&mut self.doubao_turn,&result) {
                     if let Err(error) = super::doubao_turn::observe(turn,&id,value) { self.forget_http(&id); return Err(error); }
                 }
@@ -483,6 +547,9 @@ impl Context {
                 sink.events.send(super::super::StreamEvent::Head(proto::StreamHead {
                     status, headers: headers.into_iter().collect(), upstream: proto::UpstreamKind::Chat,
                 })).map_err(|_| super::error("下游请求已结束"))?;
+                if self.conversation.is_some() && !self.upstream_protocol_noted {
+                    self.note_upstream_protocol("proprietary", false);
+                }
                 if (200..400).contains(&status) {
                     self.confirm_stream_started();
                 }
@@ -507,5 +574,41 @@ impl Context {
             }
             _ => Err(proto::WireError::with_code("插件请求了未支持的主程序能力", proto::WireError::NO_METHOD)),
         }
+    }
+}
+
+fn account_proxy_unavailable(raw: &str) -> proto::WireError {
+    let redacted = super::super::redact_diagnostic(raw.trim());
+    let detail = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let message = if detail.is_empty() {
+        "账号代理不可用".to_string()
+    } else if detail.starts_with("账号代理不可用") {
+        detail.chars().take(300).collect()
+    } else {
+        format!("账号代理不可用（{}）", detail.chars().take(300).collect::<String>())
+    };
+    proto::WireError::with_code(message, "account_proxy_unavailable")
+}
+
+fn infer_upstream_protocol_from_url(raw: &str) -> Option<&'static str> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+    if path.ends_with("/chat/completions") {
+        Some("chat_completions")
+    } else if path.ends_with("/responses") {
+        Some("responses")
+    } else if path.ends_with("/messages") {
+        Some("anthropic")
+    } else if path.contains(":streamgeneratecontent")
+        || path.contains(":generatecontent")
+        || path.ends_with("/generatecontent")
+    {
+        Some("gemini")
+    } else if path.ends_with("/images/generations") {
+        Some("images_generations")
+    } else if path.ends_with("/images/edits") {
+        Some("images_edits")
+    } else {
+        None
     }
 }
