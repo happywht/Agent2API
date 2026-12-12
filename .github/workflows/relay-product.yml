@@ -1,0 +1,79 @@
+name: Relay product
+on:
+  workflow_call:
+    inputs:
+      product:
+        type: string
+        required: true
+      publish:
+        type: boolean
+        required: true
+permissions: {}
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      base: ${{ steps.plan.outputs.base }}
+      pr: ${{ steps.plan.outputs.pr }}
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          ref: main
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          case "$PRODUCT" in agent|gateway) ;; *) exit 2 ;; esac
+          if [[ "$PUBLISH" == true ]]; then
+            python3 scripts/relay-update/sync.py "$PRODUCT" --publish
+          else
+            python3 scripts/relay-update/sync.py "$PRODUCT"
+          fi
+  verify:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: |
+          python3 scripts/relay-update/test_sync.py
+          python3 scripts/relay-update/verify.py
+  decision:
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.pr != ''
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      statuses: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.verify.result }}
+          NUMBER: ${{ needs.prepare.outputs.pr }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+          BASE: ${{ needs.prepare.outputs.base }}
+          CANDIDATE: ${{ needs.prepare.outputs.sha }}
+        run: python3 scripts/relay-update/sync.py finish

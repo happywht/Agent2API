@@ -1,0 +1,49 @@
+name: Relay updates
+on:
+  schedule:
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Check only or apply the update policy
+        type: choice
+        options: [check, sync]
+        default: check
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: relay-update-${{ github.event.pull_request.number || 'daily' }}
+  cancel-in-progress: false
+jobs:
+  guard:
+    name: relay-guard
+    if: github.event_name == 'pull_request' && github.repository == 'happywht/Agent2API'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: |
+          python3 scripts/relay-update/test_sync.py
+          python3 scripts/relay-update/verify.py
+  update:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'happywht/Agent2API'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        product: [agent, gateway]
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    uses: ./.github/workflows/relay-product.yml
+    with:
+      product: ${{ matrix.product }}
+      publish: ${{ github.event_name == 'schedule' || inputs.mode == 'sync' }}
