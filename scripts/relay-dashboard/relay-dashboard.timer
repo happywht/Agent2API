@@ -1,0 +1,8 @@
+[Unit]
+Description=Relay statistics refresh
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target

@@ -244,6 +244,14 @@ powershell -File .\scripts\windows-codearts-callback.ps1 -Install -DeploymentDir
 
 같은 Windows 컴퓨터에서 `http://127.0.0.1:18080`을 엽니다. 스크립트는 현재 사용자 로그인 시 시작하고 자동 복구하는 예약 작업을 등록하며, 로그는 `%LOCALAPPDATA%\Agent2API\windows-codearts-web`에 저장합니다. CodeArts는 로그인마다 동적 콜백 포트를 사용합니다. ChatGPT 구독은 `/auth/callback`과 포트 `1455`를 우선 사용하며 컨테이너에서 포트가 사용 중이면 동적 포트를 사용합니다. 연결은 진행 중인 로그인의 콜백 포트만 수신하며 해당 포트를 Docker에 게시할 필요가 없습니다. Windows 호스트에서 콜백 포트를 이미 사용 중이면 기존 리스너를 유지하고 패널에 충돌 해결 안내가 표시됩니다. 이 연결은 로컬 브라우저, CodeArts 및 ChatGPT 구독을 지원합니다.
 
+New API와 함께 사용하는 선택적 로컬 대시보드입니다. 배포 폴더의 `.env`에 서로 다른 난수 3개를 설정하고 저장소 루트에서 실행한 뒤 위의 콜백 브리지를 시작하세요. 18080 포트에 `relayadmin`으로 로그인하고 오른쪽 아래에서 여세요. 매분 로컬 데이터를 읽으며 설정하지 않은 상태 검사는 알 수 없음으로 표시합니다.
+
+`SESSION_SECRET` · `A2_ADMIN_PASSWORD` · `A2_MANAGEMENT_KEY`
+
+```powershell
+docker compose --env-file C:\path\to\deployment\.env -f scripts/compose.relay.yaml up -d
+```
+
 ## 확인과 클라이언트 연결
 
 게이트웨이가 뜨면 curl로 연결을 확인합니다(`model`에는 `GET /v1/models`에 실제로 있는 이름을 넣으세요):

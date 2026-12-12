@@ -244,6 +244,14 @@ powershell -File .\scripts\windows-codearts-callback.ps1 -Install -DeploymentDir
 
 Open `http://127.0.0.1:18080` on the same Windows computer. The script registers a scheduled task that starts at the current user's logon and recovers automatically. Logs are in `%LOCALAPPDATA%\Agent2API\windows-codearts-web`. CodeArts uses a dynamic callback port for each login. ChatGPT subscriptions use `/auth/callback` and prefer port `1455`, falling back to a dynamic port if that port is busy inside the container. The bridge listens only on active login callback ports, with no Docker mapping required for those ports. If a callback port is already occupied on the Windows host, the existing listener remains in place and the panel reports the conflict so it can be resolved. This bridge supports a local browser, CodeArts and ChatGPT subscriptions.
 
+Optional local dashboard with New API. Set three distinct random values in the deployment directory’s `.env`, run the command from the repository root and start the callback bridge as above. Sign in as `relayadmin` on port 18080 and open the dashboard at bottom right. It reads local data every minute and marks unconfigured health checks as unknown.
+
+`SESSION_SECRET` · `A2_ADMIN_PASSWORD` · `A2_MANAGEMENT_KEY`
+
+```powershell
+docker compose --env-file C:\path\to\deployment\.env -f scripts/compose.relay.yaml up -d
+```
+
 ## Verification and client setup
 
 Once the gateway is up, use curl to confirm connectivity (put any name that actually exists in `GET /v1/models` into `model`):

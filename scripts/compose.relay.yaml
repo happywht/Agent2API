@@ -1,0 +1,53 @@
+name: agent2api-dev
+
+services:
+  new-api:
+    image: calciumion/new-api:v1.0.0-rc.52@sha256:3015ce453f9a0cc1b4f332e145b5006a813f0b9a03e7c7573fde9a6ae528f015
+    ports:
+      - "127.0.0.1:13000:3000"
+    environment:
+      TZ: Asia/Shanghai
+      DEFAULT_LANGUAGE: zh-CN
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env}
+    volumes:
+      - gateway-data:/data
+    restart: unless-stopped
+
+  agent2api:
+    image: aimodcc/agent2api:3.6.8@sha256:da78586aa99f0ad7ba4b3d771724ab90646dc52a99764e04694b8a4caca3accb
+    ports:
+      - "127.0.0.1:18082:3066"
+    environment:
+      AGENT2API_PANEL_PORT: "3066"
+      AGENT2API_ADMIN_USER: relayadmin
+      AGENT2API_ADMIN_PASSWORD: ${A2_ADMIN_PASSWORD:?Set A2_ADMIN_PASSWORD in .env}
+      AGENT2API_PROXY_API_KEY: ${A2_MANAGEMENT_KEY:?Set A2_MANAGEMENT_KEY in .env}
+      AGENT2API_SELF_UPDATE: "0"
+    volumes:
+      - agent2api-data:/data
+    restart: unless-stopped
+
+  dashboard:
+    image: python:3.12-slim
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TZ: Asia/Shanghai
+      RELAY_GATEWAY_DATA: /gateway
+      RELAY_AGENT_DATA: /agent
+      RELAY_OPS_DIR: /ops
+      RELAY_OUTPUT_DIR: /out
+    volumes:
+      - gateway-data:/gateway:ro
+      - agent2api-data:/agent:ro
+      - ./relay-dashboard/snapshot.py:/snapshot.py:ro
+      - ./relay-dashboard/runtime:/out
+    command: ["sh", "-c", "while true; do python -B /snapshot.py; sleep 60; done"]
+    depends_on: [new-api, agent2api]
+    restart: unless-stopped
+
+volumes:
+  agent2api-data:
+  gateway-data:

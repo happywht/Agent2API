@@ -244,6 +244,14 @@ powershell -File .\scripts\windows-codearts-callback.ps1 -Install -DeploymentDir
 
 同じ Windows マシンで `http://127.0.0.1:18080` を開きます。スクリプトは現在のユーザーのログオン時起動と自動復旧のタスクを登録し、ログを `%LOCALAPPDATA%\Agent2API\windows-codearts-web` に保存します。CodeArts はログインごとに動的コールバックポートを使用します。ChatGPT サブスクリプションは `/auth/callback` とポート `1455` を優先し、コンテナー内で使用中の場合は動的ポートを使用します。中継が待ち受けるのは実行中のログインのコールバックポートのみで、Docker で公開する必要はありません。Windows ホストですでに使用中のポートでは既存のリスナーを維持し、パネルにポート競合を表示します。この中継はローカルブラウザー、CodeArts、ChatGPT サブスクリプションに対応します。
 
+New API と連携する任意のローカルダッシュボードです。配置先の `.env` に別々の乱数を 3 つ設定し、リポジトリのルートで実行後、上記のコールバックブリッジを起動します。ポート 18080 に `relayadmin` でログインし、右下から開きます。ローカルデータを毎分読み取り、未設定の監視項目は不明と表示します。
+
+`SESSION_SECRET` · `A2_ADMIN_PASSWORD` · `A2_MANAGEMENT_KEY`
+
+```powershell
+docker compose --env-file C:\path\to\deployment\.env -f scripts/compose.relay.yaml up -d
+```
+
 ## 動作確認とクライアント接続
 
 ゲートウェイが起動したら、curl で接続を確認します（`model` には `GET /v1/models` に実在する名前を入れてください）:

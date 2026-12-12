@@ -1,0 +1,17 @@
+[Unit]
+Description=CodeArts OAuth continuation for the relay admin panel
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -B /usr/local/lib/compute-relay/cloud-codearts-callback.py
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TasksMax=24
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

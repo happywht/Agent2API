@@ -258,6 +258,14 @@ powershell -File .\scripts\windows-codearts-callback.ps1 -Install -DeploymentDir
 
 在同一台 Windows 電腦開啟 `http://127.0.0.1:18080`。指令碼註冊目前使用者登入時啟動且自動復原的排程工作，日誌位於 `%LOCALAPPDATA%\Agent2API\windows-codearts-web`。CodeArts 每次使用動態回呼連接埠。ChatGPT 訂閱使用 `/auth/callback`，優先使用連接埠 `1455`，容器內該連接埠被占用時改用動態連接埠。橋接僅監聽目前登入的回呼連接埠，無須透過 Docker 發布。若 Windows 主機的回呼連接埠已被占用，既有監聽程式會保留，面板會提示處理連接埠衝突。此橋接適用於本機瀏覽器、CodeArts 和 ChatGPT 訂閱。
 
+選用的本機執行看板與 New API 整合部署。於部署目錄的 `.env` 設定以下三個獨立隨機值，在儲存庫根目錄執行指令，再依上方步驟啟動回呼橋接。以 `relayadmin` 登入 18080 連接埠後，從右下角開啟看板。每分鐘唯讀彙整本機資料，未設定巡檢時顯示未知。
+
+`SESSION_SECRET` · `A2_ADMIN_PASSWORD` · `A2_MANAGEMENT_KEY`
+
+```powershell
+docker compose --env-file C:\path\to\deployment\.env -f scripts/compose.relay.yaml up -d
+```
+
 ## 驗證與客戶端接入
 
 閘道起來後，用 curl 確認連線性（`model` 填 `GET /v1/models` 裡任一實際存在的名字）：

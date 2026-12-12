@@ -123,6 +123,30 @@ function listenForCallback(listeners, postLogin, login, { port, path, acceptsTic
   });
 }
 
+const dashboard = new URL('./relay-dashboard/', import.meta.url);
+
+async function serveDashboard(req, res, upstreamPort) {
+  const file = /^\/api\/relay-ops\/(entry\.js|index\.html|(?:1|7|14)\.json)$/.exec(req.url)?.[1];
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (!file || req.method !== 'GET') return send(res, 404, 'Not found');
+  const cookie = req.headers.cookie?.split(';').map(x => x.trim()).find(x => x.startsWith('agent2api-panel='));
+  if (!cookie) return send(res, 401, 'Panel sign-in required');
+  try {
+    const auth = await fetch(`http://${HOST}:${upstreamPort}/api/routing`, {
+      headers: { cookie }, redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
+    if (!auth.ok || (await auth.json()).success !== true) return send(res, 401, 'Panel sign-in required');
+    const json = file.endsWith('.json');
+    const body = readFileSync(new URL(json ? 'runtime/' + file : file, dashboard));
+    res.setHeader('Content-Type', (json ? 'application/json' : file.endsWith('.js') ? 'text/javascript' : 'text/html') + '; charset=utf-8');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'");
+    res.end(body);
+  } catch {
+    send(res, 503, 'Dashboard temporarily unavailable');
+  }
+}
+
 export function createPanelProxy({ upstreamPort, adminKey }) {
   const listeners = new Set();
   async function postLogin(operation, payload) {
@@ -176,12 +200,31 @@ export function createPanelProxy({ upstreamPort, adminKey }) {
       send(response, 400, { success: false, message: 'Use the local panel address.' });
       return;
     }
+    if (browser.url.startsWith('/api/relay-ops/')) {
+      void serveDashboard(browser, response, upstreamPort);
+      return;
+    }
+    const home = browser.method === 'GET' && browser.url.split('?')[0] === '/';
     const loginStart = browser.method === 'POST' && browser.url === `${LOGIN}/start`;
     const headers = { ...browser.headers };
-    if (loginStart) headers['accept-encoding'] = 'identity';
+    if (loginStart || home) headers['accept-encoding'] = 'identity';
     const upstream = http.request({
       host: HOST, port: upstreamPort, method: browser.method, path: browser.url, headers,
     }, (result) => {
+      if (home && result.statusCode === 200 && result.headers['content-type']?.includes('text/html') && !result.headers['content-encoding']) {
+        const chunks = [];
+        result.on('data', chunk => chunks.push(chunk));
+        result.on('error', () => response.destroy());
+        result.on('end', () => {
+          const html = Buffer.concat(chunks).toString('utf8').replace(/<\/body>/i,
+            '<script defer src="/api/relay-ops/entry.js"></script></body>');
+          const out = { ...result.headers, 'cache-control': 'private, no-store' };
+          for (const key of ['content-length','transfer-encoding','etag']) delete out[key];
+          response.writeHead(200, out);
+          response.end(html);
+        });
+        return;
+      }
       if (loginStart) {
         void forwardLogin(result, response);
         return;

@@ -8,6 +8,34 @@ const host = '127.0.0.1';
 const managementKey = 'test-management-key';
 const loginPath = '/api/session/login';
 
+test('dashboard requires an active panel cookie and never accepts an API key alone', async t => {
+  let active = true;
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, {'content-type':'text/html', 'content-length':13});
+      return res.end('<body></body>');
+    }
+    const valid = active && req.url === '/api/routing' &&
+      req.headers.cookie === 'agent2api-panel=test-session' && !req.headers['x-api-key'];
+    json(res, valid ? 200 : 401, {success:valid});
+  });
+  const upstreamPort = await startServer(upstream);
+  const panel = createPanelProxy({upstreamPort, adminKey:managementKey});
+  const url = 'http://' + host + ':' + await startServer(panel);
+  t.after(async () => { await stopServer(panel); await stopServer(upstream); });
+  assert.match(await (await fetch(url)).text(), /relay-ops\/entry\.js/);
+  const page = url + '/api/relay-ops/index.html';
+  const headers = {'x-api-key':managementKey};
+  assert.equal((await fetch(page, {headers})).status, 401);
+  headers.cookie = 'agent2api-panel=test-session; unrelated=private';
+  const ok = await fetch(page, {headers});
+  assert.equal(ok.status, 200);
+  assert.match(ok.headers.get('cache-control'), /no-store/);
+  assert.equal((await fetch(url + '/api/relay-ops/snapshot.py', {headers})).status, 404);
+  active = false;
+  assert.equal((await fetch(page, {headers})).status, 401);
+});
+
 async function startServer(server) {
   server.listen(0, host);
   await once(server, 'listening');

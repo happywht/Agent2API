@@ -244,6 +244,14 @@ powershell -File .\scripts\windows-codearts-callback.ps1 -Install -DeploymentDir
 
 Abra `http://127.0.0.1:18080` na mesma máquina Windows. O script registra uma tarefa agendada para iniciar no logon do usuário atual e recuperar o serviço automaticamente. Os logs ficam em `%LOCALAPPDATA%\Agent2API\windows-codearts-web`. O CodeArts usa uma porta dinâmica para cada login. A assinatura ChatGPT usa `/auth/callback` e prefere a porta `1455`, com uma porta dinâmica como alternativa quando ela está ocupada no contêiner. A ponte escuta somente as portas de callback de logins em andamento, sem precisar publicá-las no Docker. Se uma porta de callback estiver ocupada no host Windows, o processo existente permanece e o painel informa o conflito para resolução. A ponte atende ao navegador local, ao CodeArts e à assinatura ChatGPT.
 
+Painel local opcional com New API. Defina três valores aleatórios distintos no arquivo `.env` da implantação, execute o comando na raiz do repositório e inicie a ponte de retorno acima. Entre como `relayadmin` na porta 18080 e abra o painel no canto inferior direito. A leitura dos dados locais ocorre a cada minuto. Verificações não configuradas aparecem como desconhecidas.
+
+`SESSION_SECRET` · `A2_ADMIN_PASSWORD` · `A2_MANAGEMENT_KEY`
+
+```powershell
+docker compose --env-file C:\path\to\deployment\.env -f scripts/compose.relay.yaml up -d
+```
+
 ## Verificação e conexão do cliente
 
 Com o gateway no ar, use curl para confirmar a conectividade (coloque em `model` qualquer nome que exista de fato em `GET /v1/models`):
