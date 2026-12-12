@@ -9,6 +9,7 @@ const PROVIDERS = {
     redirectParameter: 'auth_callback_url',
     callbackPath: '/oauth/callback',
     verifyPortParameter: true,
+    acceptsTicket: true,
   },
   'https://auth.openai.com/api/accounts/authorize': {
     redirectParameter: 'redirect_uri',
@@ -45,10 +46,22 @@ function callbackTarget(login) {
   ) {
     throw new Error('Invalid loopback callback address');
   }
-  return { port, path: provider.callbackPath };
+  return { port, path: provider.callbackPath, acceptsTicket: provider.acceptsTicket };
 }
 
-function listenForCallback(listeners, postLogin, login, { port, path }) {
+function codeArtsContinuation(nextUrl) {
+  if (typeof nextUrl !== 'string' || /[\u0000-\u0020\u007f\\]/.test(nextUrl)) {
+    throw new Error('Invalid CodeArts continuation');
+  }
+  const url = new URL(nextUrl);
+  if (url.protocol !== 'https:' || url.port || url.username || url.password
+    || (url.hostname !== 'huaweicloud.com' && !url.hostname.endsWith('.huaweicloud.com'))) {
+    throw new Error('Invalid CodeArts continuation');
+  }
+  return nextUrl;
+}
+
+function listenForCallback(listeners, postLogin, login, { port, path, acceptsTicket }) {
   const authority = `${HOST}:${port}`;
   const origin = `http://${authority}`;
   let busy = false;
@@ -58,7 +71,10 @@ function listenForCallback(listeners, postLogin, login, { port, path }) {
       return;
     }
     const target = new URL(request.url, origin);
-    if (!target.searchParams.get('state') || !(target.searchParams.get('code') || target.searchParams.get('error'))) {
+    const parameters = target.searchParams;
+    const material = parameters.get('code') || parameters.get('error')
+      || (acceptsTicket && (parameters.get('secret') || parameters.get('error_code') || parameters.get('error_description')));
+    if (!material || (!acceptsTicket && !parameters.get('state'))) {
       send(response, 404, 'Waiting for the authorization callback.');
       return;
     }
@@ -68,9 +84,18 @@ function listenForCallback(listeners, postLogin, login, { port, path }) {
     }
     busy = true;
     try {
-      const accepted = await postLogin('callback', { state: login.state, callbackUrl: target.href });
-      if (!accepted) {
+      const result = await postLogin('callback', { state: login.state, callbackUrl: target.href });
+      if (!result || result.accepted === false) {
         send(response, 400, 'The callback was rejected. Check the login status in Agent2API.');
+        return;
+      }
+      if (acceptsTicket && result.nextUrl) {
+        response.writeHead(307, {
+          Location: codeArtsContinuation(result.nextUrl),
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+        });
+        response.end();
         return;
       }
       send(response, 200, 'Callback received. Return to Agent2API to check the account.');
@@ -108,7 +133,9 @@ export function createPanelProxy({ upstreamPort, adminKey }) {
       redirect: 'error',
       signal: AbortSignal.timeout(20000),
     });
-    return result.ok && (await result.json()).success === true;
+    if (!result.ok) return null;
+    const reply = await result.json();
+    return reply.success === true ? (reply.data ?? {}) : null;
   }
 
   async function forwardLogin(upstream, response) {
@@ -185,6 +212,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const adminKey = process.env.AGENT2API_PROXY_API_KEY
     || configuredKey('AGENT2API_PROXY_API_KEY') || configuredKey('A2_MANAGEMENT_KEY');
   if (!adminKey) throw new Error('Set AGENT2API_PROXY_API_KEY in the deployment .env file.');
-  const panel = createPanelProxy({ upstreamPort: 18082, adminKey });
-  panel.listen(18080, HOST);
+  const upstreamPort = Number(process.env.AGENT2API_WEB_UPSTREAM_PORT || 18082);
+  const listenPort = Number(process.env.AGENT2API_WEB_LISTEN_PORT || 18080);
+  for (const port of [upstreamPort, listenPort]) {
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid panel port.');
+  }
+  const panel = createPanelProxy({ upstreamPort, adminKey });
+  panel.listen(listenPort, HOST);
 }

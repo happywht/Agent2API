@@ -38,7 +38,7 @@ async function readJson(request) {
   return JSON.parse(Buffer.concat(chunks).toString());
 }
 
-async function fixture(t, loginResponses) {
+async function fixture(t, loginResponses, callbackReply = () => ({ accepted: true })) {
   const callbacks = [];
   const cancellations = [];
   const upstream = http.createServer(async (request, response) => {
@@ -46,8 +46,9 @@ async function fixture(t, loginResponses) {
       json(response, 200, { success: true, data: loginResponses.shift() });
     } else if (request.url === `${loginPath}/callback`) {
       assert.equal(request.headers['x-api-key'], managementKey);
-      callbacks.push(await readJson(request));
-      json(response, 200, { success: true, data: { accepted: true } });
+      const callback = await readJson(request);
+      callbacks.push(callback);
+      json(response, 200, { success: true, data: callbackReply(callback) });
     } else if (request.url === `${loginPath}/cancel`) {
       assert.equal(request.headers['x-api-key'], managementKey);
       cancellations.push(await readJson(request));
@@ -109,6 +110,45 @@ test('concurrent CodeArts logins bind their own ports before forwarding callback
   assert.equal((await fetch(firstUrl)).status, 200);
   assert.deepEqual(context.callbacks[1], { state: 'flow-one', callbackUrl: firstUrl });
   assert.equal(context.callbacks.length, 2);
+});
+
+test('CodeArts ticket callback continues on the official portal and waits for the final code', async (t) => {
+  const port = await unusedPort();
+  const continued = 'https://codearts.huaweicloud.com/portal/authorize?continuation=example';
+  const context = await fixture(t, [login(port, 'two-step-flow')], ({ callbackUrl }) => (
+    new URL(callbackUrl).searchParams.has('secret')
+      ? { continue: true, nextUrl: continued }
+      : { accountId: 'example-account' }
+  ));
+  assert.equal((await startLogin(context.panelPort)).status, 200);
+
+  const first = new URL(`http://${host}:${port}/oauth/callback`);
+  first.searchParams.set('secret', 'example-ticket');
+  first.searchParams.set('redirect', continued);
+  const response = await fetch(first, { redirect: 'manual' });
+  assert.equal(response.status, 307);
+  assert.equal(response.headers.get('location'), continued);
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+
+  const final = `http://${host}:${port}/oauth/callback?code=final-code&state=provider-state`;
+  assert.equal((await fetch(final)).status, 200);
+  assert.deepEqual(context.callbacks, [
+    { state: 'two-step-flow', callbackUrl: first.href },
+    { state: 'two-step-flow', callbackUrl: final },
+  ]);
+  await assert.rejects(fetch(final));
+});
+
+test('CodeArts does not follow a callback continuation outside Huawei Cloud', async (t) => {
+  const port = await unusedPort();
+  const context = await fixture(t, [login(port, 'unsafe-continuation')], () => ({
+    continue: true, nextUrl: 'https://codearts.huaweicloud.com.example.org/authorize',
+  }));
+  assert.equal((await startLogin(context.panelPort)).status, 200);
+  const first = `http://${host}:${port}/oauth/callback?secret=example-ticket`;
+  const response = await fetch(first, { redirect: 'manual' });
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get('location'), null);
 });
 
 test('occupied callback port rejects and cancels the login without stopping the panel', async (t) => {
