@@ -14,7 +14,7 @@ services:
     restart: unless-stopped
 
   agent2api:
-    image: aimodcc/agent2api:3.6.8@sha256:da78586aa99f0ad7ba4b3d771724ab90646dc52a99764e04694b8a4caca3accb
+    image: aimodcc/agent2api:3.6.9@sha256:99fea0b3aafa26feed4d9c72dcf0c2297e636c90eaf41a5fa895f88b2612902f
     ports:
       - "127.0.0.1:18082:3066"
     environment:
