@@ -134,7 +134,6 @@ def plan(product, publish):
         changed = git("diff", "--name-only", base, tree, "--", *PROTECTED)
         if changed:
             note("上游改动涉及受保护文件，需要人工审查。\n\n" + "\n".join("- `" + path + "`" for path in changed.splitlines()))
-            note(f"对比：https://github.com/{upstream}/compare/{current}...{tag}")
             raise RuntimeError("Protected files require manual review")
         parents += ["-p", remote]
     updated = pat.sub(image + ":" + image_tag + "@" + pin, compose)
