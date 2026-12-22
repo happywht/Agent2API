@@ -2,7 +2,7 @@ name: agent2api-dev
 
 services:
   new-api:
-    image: calciumion/new-api:v1.0.0-rc.52@sha256:3015ce453f9a0cc1b4f332e145b5006a813f0b9a03e7c7573fde9a6ae528f015
+    image: calciumion/new-api:v1.0.0-rc.53@sha256:23e75ce025da34f2cbb9e5f232fb5ee8db511e01d9ccc600771cf9e2e53cec3f
     ports:
       - "127.0.0.1:13000:3000"
     environment:
@@ -14,7 +14,7 @@ services:
     restart: unless-stopped
 
   agent2api:
-    image: aimodcc/agent2api:3.6.10@sha256:e8f4cb4888b2b787a93dc1061049cc68e4e4badda8b8cbb442b4b2b9a4e9b10c
+    image: aimodcc/agent2api:3.7.4@sha256:8ae783c2219001069e545ce558f9fcf85e0e6c887d47eda4a35aa1220dac82f7
     ports:
       - "127.0.0.1:18082:3066"
     environment:
