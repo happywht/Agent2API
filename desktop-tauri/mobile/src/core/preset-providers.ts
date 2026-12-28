@@ -13,6 +13,9 @@ export const CUSTOM_PROTOCOL_OPTIONS: ReadonlyArray<CustomProtocolOption> = [
   { value: 'rerank', label: 'Rerank (/rerank)' },
   { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
   { value: 'systemone', label: 'System One (/systemone)' },
+  { value: 'tts', label: 'OpenAI - Speech (/audio/speech)' },
+  { value: 'gemini_tts', label: 'Gemini - Speech (/audio/speech, 翻译)' },
+  { value: 'transcription', label: 'OpenAI - Transcription (/audio/transcriptions)' },
 ]
 
 export type PresetProviderTemplate = {
@@ -44,7 +47,7 @@ const ANTHROPIC_BETA_HEADERS = {
 export const PRESET_PROVIDER_TEMPLATES: ReadonlyArray<PresetProviderTemplate> = [
   {
     key: 'beichen',
-    name: '北辰 API 中转站',
+    name: '北辰 API',
     protocol: 'chat_completions',
     baseUrl: 'https://api.beichenapi.com/v1',
     hint: '使用北辰控制台生成的 API Key；可用模型与价格以平台实时信息为准。',
