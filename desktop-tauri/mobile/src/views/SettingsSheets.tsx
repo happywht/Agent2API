@@ -26,6 +26,7 @@ import {
   formatDateTime,
   formatDuration,
   providerDisplayName,
+  syncProviderLabels,
 } from '../core/format'
 import { formatCost, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
 import { t } from '../core/i18n'
@@ -278,9 +279,11 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
   const loadFilters = async () => {
     try {
       const opts = await fetchRequestFilters()
+      const providers = Array.isArray(opts?.providers) ? opts.providers : []
+      syncProviderLabels(providers)
       setFilterOptions({
         models: Array.isArray(opts?.models) ? opts.models : [],
-        providers: Array.isArray(opts?.providers) ? opts.providers : [],
+        providers,
       })
     } catch {
       /* ignore */
@@ -1157,6 +1160,27 @@ export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
                 try {
                   await saveCompatSwitch('cors', next)
                   store.toast('已更新 CORS 设置', 'success')
+                } catch (err) {
+                  setBundle(prev)
+                  store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
+                }
+              }}
+            />
+          }
+        />
+        <ListItem
+          icon='activity'
+          title='额度快照只读接口'
+          subtitle='允许网关 Key 只读查询缓存额度（/v1/quota）'
+          trailing={
+            <CommonSwitch
+              checked={Boolean(bundle?.quotaApiEnabled)}
+              onChange={async next => {
+                const prev = bundle
+                setBundle(cur => (cur ? { ...cur, quotaApiEnabled: next } : cur))
+                try {
+                  await saveCompatSwitch('quota-api', next)
+                  store.toast('已更新额度快照接口设置', 'success')
                 } catch (err) {
                   setBundle(prev)
                   store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
